@@ -282,6 +282,8 @@ enum FileFinder {
         "what", "which", "how", "much", "many", "when", "where", "who", "why", "did", "does", "do", "is",
         "are", "was", "were", "i", "my", "me", "tell", "say", "says", "said", "according", "total",
         "last", "month", "week", "year", "ago", "this", "there",
+        // "how much fees have I totally paid in all years": asking, not content.
+        "have", "has", "had", "all", "totally", "years", "in", "at",
     ]
 
     /// The words the file answering `question` would hold, from Pip's brain
@@ -309,7 +311,13 @@ enum FileFinder {
         var line = value("file") + " " + value("says")
         // Often it answers without the labels ("flight ticket"): that's the line.
         if line.trimmingCharacters(in: .whitespaces).isEmpty { line = lines.prefix(2).joined(separator: " ") }
-        let words = Tokens.of(line).filter { !filler.contains($0) && !questionWords.contains($0) }.prefix(6)
+        // Not the instruction's own words echoed back ("2022 expense records
+        // it contains 2022"), and each word once.
+        let asked = Set(Tokens.of("file says the kind of what it is would contain contains words spelt correctly"))
+        var seen = Set<String>()
+        let words = Tokens.of(line).filter {
+            !filler.contains($0) && !questionWords.contains($0) && !asked.contains($0) && seen.insert($0).inserted
+        }.prefix(6)
         guard !words.isEmpty else { return nil }
         let said = words.joined(separator: " ")
         ActivityLog.write(.tool, String(format: "ask_files: searched also for \"%@\" (%.1fs)", said, Date().timeIntervalSince(started)))
@@ -377,7 +385,9 @@ enum FileFinder {
         if blocks == nil { blocks = await keywordExcerpts(needles: needles, files: chosen, abouts: abouts) }
         let text = "From the user's files (answer only from these, and name the file you used; "
             + "if they don't say, tell the user it isn't there. A number, date or name from an earlier web "
-            + "search or guess is not the user's — only what these excerpts say):\n"
+            + "search or guess is not the user's — only what these excerpts say. Adding amounts up: list each "
+            + "payment with its date, count each one once — the same payment shows in a receipt, a statement and "
+            + "an invoice, and a total line already sums the lines above it — and add them with calculate):\n"
             + (blocks ?? []).joined(separator: "\n\n")
         return (chosen.map(\.url), text)
     }
@@ -539,20 +549,39 @@ enum FileFinder {
         //    answer depended on the question's wording — "when is my return
         //    flight" got the outbound leg, "flight details returning" the
         //    return one — and a short file has no need to guess.
-        let budget = 4_500
+        // 6,000 once every file got its best passage first (4,500 left a
+        // ticket, fourth of six files, one passage: the wrong leg).
+        let budget = 6_000
         var used = 0
         var whole: [Int: String] = [:]
+        var picks: [Int: [Int]] = [:]
+        let ranked = scored.sorted(by: { $0.score > $1.score })
+        // Every file's best passage first: two short invoices went in whole
+        // and took the budget, and the statement listing each payment by date
+        // got nothing — so the brain added up the invoices' running totals.
+        var firsts: [Int: Int] = [:]
+        for entry in ranked where firsts[entry.file] == nil {
+            firsts[entry.file] = entry.position
+        }
+        let reserved = firsts.reduce(0) { $0 + read[$1.key].passages[$1.value].count }
         // By how well each matched, not list order: "latest" puts the newest
         // first, and the ticket saved three weeks earlier came fourth.
         for file in read.indices.sorted(by: { read[$0].candidate.score > read[$1].candidate.score }).prefix(3) {
             let text = read[file].text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !text.isEmpty, text.count <= 3_000, used + text.count <= budget else { continue }
+            // Whole only within what the other files' best passages leave.
+            let others = reserved - (firsts[file].map { read[file].passages[$0].count } ?? 0)
+            guard !text.isEmpty, text.count <= 3_000, used + text.count + others <= budget else { continue }
             whole[file] = text
             used += text.count
         }
+        for (file, position) in firsts where whole[file] == nil {
+            let passage = read[file].passages[position]
+            guard used + passage.count <= budget else { continue }
+            picks[file] = [position]
+            used += passage.count
+        }
         let perFile = max(2, 6 / read.count)
-        var picks: [Int: [Int]] = [:]
-        for entry in scored.sorted(by: { $0.score > $1.score }) where whole[entry.file] == nil {
+        for entry in ranked where whole[entry.file] == nil && picks[entry.file]?.contains(entry.position) != true {
             let passage = read[entry.file].passages[entry.position]
             let room = entry.file == 0 ? perFile + 2 : perFile
             guard picks[entry.file, default: []].count < room, used + passage.count <= budget else { continue }
@@ -566,7 +595,14 @@ enum FileFinder {
                               + "\n(the whole file)\n" + text)
                 continue
             }
-            guard let positions = picks[file] else { continue }
+            // No room for a passage: its header still goes, with Pip's note
+            // and facts on it ("payment date: 16-Sep-2025; amount: …").
+            guard let positions = picks[file] else {
+                if let note = abouts[document.candidate.url.path] {
+                    blocks.append(blockHeader(blocks.count + 1, document.candidate, about: note))
+                }
+                continue
+            }
             let excerpt = positions.sorted().map { document.passages[$0] }.joined(separator: " … ")
             blocks.append(blockHeader(blocks.count + 1, document.candidate, about: abouts[document.candidate.url.path])
                           + "\n" + excerpt)

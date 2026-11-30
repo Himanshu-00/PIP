@@ -641,6 +641,9 @@ final class PetAgent: ObservableObject {
     private var lookups: [String: String] = [:]
     private var fruitless = 0
     private static let toolBudget = 8
+    /// `ask_files` calls for one request (`loopGuard`).
+    private static let fileReadBudget = 3
+    private var fileReads = 0
 
     /// Tools that only look things up: running one again with the same
     /// arguments can't give a different answer within a request.
@@ -656,6 +659,18 @@ final class PetAgent: ObservableObject {
             return "Not done: you already ran this with the same arguments; its result was:\n" + ActivityLog.short(earlier, 600)
         }
         toolCalls += 1
+        // Reading files: each read puts ~2,000 tokens of excerpts in front of
+        // the brain, and every later step reads them all again. "Fees this
+        // year + last" read the files for one year, then the other, then
+        // three years nobody asked about (8 reads, 13,000 tokens, 5 minutes).
+        if name == "ask_files" {
+            fileReads += 1
+            if fileReads > Self.fileReadBudget {
+                return "Not done: you've read the user's files \(Self.fileReadBudget) times for this request. "
+                    + "Answer now from what those excerpts said (add them up with calculate if needed), "
+                    + "and say what wasn't there."
+            }
+        }
         if toolCalls > Self.toolBudget {
             return "Not done: that's \(Self.toolBudget) tools for one request. Answer now from what you have, or ask the user."
         }
@@ -881,6 +896,7 @@ final class PetAgent: ObservableObject {
         requestStarted = Date()
         foundThisRequest = []
         toolCalls = 0
+        fileReads = 0
         lookups = [:]
         fruitless = 0
         defer { activity = nil }
@@ -960,6 +976,10 @@ final class PetAgent: ObservableObject {
 
         var rounds = 0
         var lastCalls = ""
+        // What this request's tools returned, for the number check below.
+        var toolText: [String] = []
+        var readFiles = false
+        var numbersChecked = false
         while rounds < 16 {
             rounds += 1
             guard !Task.isCancelled else { return }
@@ -980,6 +1000,28 @@ final class PetAgent: ObservableObject {
             if !calls.isEmpty, calls == lastCalls { break }
             lastCalls = calls
 
+            // An answer from the user's files whose amounts aren't in them:
+            // sent back once to be worked out with calculate. a fees total
+            // was neither in the statements nor the sum of the two it named.
+            if response.toolCalls.isEmpty, readFiles, !numbersChecked {
+                let unsupported = Self.unsupportedNumbers(in: response.content,
+                                                          sources: toolText.joined(separator: "\n") + "\n" + text)
+                if !unsupported.isEmpty {
+                    numbersChecked = true
+                    partial = nil
+                    ActivityLog.write(.blocked, "reply: \(unsupported.count) number(s) not in the files or a calculation — asked again")
+                    let note: [String: Any] = [
+                        "role": "user",
+                        "content": "(Check before answering: \(unsupported.joined(separator: ", ")) isn't in the files you "
+                            + "read or in a calculate result. Take each amount from the files as written — a running "
+                            + "total already includes the payments before it — add them with calculate, then answer.)",
+                    ]
+                    messages.append(response.raw)
+                    messages.append(note)
+                    continue
+                }
+            }
+
             history.append(response.raw)
             messages.append(response.raw)
 
@@ -996,6 +1038,8 @@ final class PetAgent: ObservableObject {
                 ConversationLog.write(.tool, "\(call.name) \(QwenChat.json(call.arguments))")
                 let result = await perform(call.name, call.arguments)
                 results.append(result)
+                toolText.append(result)
+                if ["ask_files", "look_at_photo"].contains(self.tool(call.name, call.arguments).name) { readFiles = true }
                 let message: [String: Any] = ["role": "tool", "content": result, "tool_name": call.name]
                 history.append(message)
                 messages.append(message)
@@ -1021,11 +1065,46 @@ final class PetAgent: ObservableObject {
         reply("I got a bit tangled up. Could you ask that another way?")
     }
 
+    /// Amounts in a reply that appear nowhere in `sources` (what the tools
+    /// returned, and the question): "$4,200", "1,250.50", "15300". Small
+    /// numbers (counts, days of the month) and years aren't checked.
+    static func unsupportedNumbers(in reply: String, sources: String) -> [String] {
+        let pattern = #"[$€£₹]?\s?\d[\d,]*(?:\.\d+)?"#
+        func values(_ text: String) -> [(said: String, value: String)] {
+            guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+            return regex.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap { match in
+                guard let range = Range(match.range, in: text) else { return nil }
+                let said = String(text[range]).trimmingCharacters(in: .whitespaces)
+                var digits = said.filter { $0.isNumber || $0 == "." }
+                if digits.contains(".") {
+                    while digits.hasSuffix("0") { digits.removeLast() }
+                    if digits.hasSuffix(".") { digits.removeLast() }
+                }
+                guard !digits.isEmpty else { return nil }
+                return (said, digits)
+            }
+        }
+        let known = Set(values(sources).map(\.value))
+        var out: [String] = []
+        for (said, value) in values(reply) where !known.contains(value) {
+            let money = said.first.map { "$€£₹".contains($0) } ?? false
+            let whole = Double(value) ?? 0
+            let year = !money && !said.contains(",") && !value.contains(".") && (1900...2100).contains(Int(value) ?? 0)
+            // Worth checking: money, or a number of 100 or more that isn't a year.
+            guard !year, money || whole >= 100 else { continue }
+            if !out.contains(said) { out.append(said) }
+        }
+        return out
+    }
+
     /// A `think` that runs on one of Pip's own brains and streams the reply
     /// into the bubble (and the voice) as it's written.
     private func streamingThink(_ brain: LocalBrain) -> ([[String: Any]]) async throws -> OllamaClient.Reply {
         { [weak self] messages in
-            try await brain.chat(messages: messages, tools: PetTools.schemas) { text in
+            // No thinking pass (`LocalBrain.thought`): tried on answers from
+            // files (2026-12-01), it ran out its 400 tokens, took 40 s more,
+            // and still added a balance owing as a payment.
+            return try await brain.chat(messages: messages, tools: PetTools.schemas) { text in
                 Task { @MainActor in
                     guard let self, self.isThinking else { return }
                     self.partial = text
@@ -1569,6 +1648,12 @@ final class PetAgent: ObservableObject {
                 return "Not done: this is a new request — call find_files with the user's own words for what they "
                     + "described (not an earlier file's name), then look at its results in order."
             }
+            // A file it found, named without its folder ("fees_receipt.pdf"
+            // after ask_files read /…/fees_receipt.pdf): that file.
+            if !path.isEmpty, !path.hasPrefix("/") {
+                let matches = foundPaths.filter { ($0 as NSString).lastPathComponent == name }
+                if matches.count == 1, let match = matches.first { path = match }
+            }
             if !path.isEmpty, !foundPaths.contains(path) {
                 // Looked up by name only when the user typed it: a guessed
                 // name that happened to exist opened a photo of chopsticks.
@@ -1766,6 +1851,7 @@ final class PetAgent: ObservableObject {
             }
             // The files it read show as rows, so the answer can be checked.
             files.forEach { foundPaths.insert($0.path) }
+            foundThisRequest.formUnion(files.map(\.path))
             found = files
             return evidence
         case "timer":

@@ -82,7 +82,8 @@ enum SearchChecks {
         var passed = 0
         for check in checks {
             let (files, text) = await FileFinder.evidence(question: check.question, query: nil)
-            let found = check.expect.contains { text.localizedCaseInsensitiveContains($0) }
+            // Every part: a sum needs each payment ("1,200" and "3,450"), not one.
+            let found = check.expect.allSatisfy { text.localizedCaseInsensitiveContains($0) }
             if found { passed += 1 }
             ActivityLog.write(.search, "ask check \"\(check.question)\" → \(found ? "has the answer" : "MISSING the answer")"
                               + String(format: " (%ld characters)", text.count)
