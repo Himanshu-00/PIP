@@ -471,6 +471,18 @@ final class PetAgent: ObservableObject {
         noteOffer = NoteOffer(title: title, body: body)
     }
 
+    #if DEBUG
+    /// For tests (`-freshChat YES`): nothing remembered in memory, so an
+    /// answer can't come from earlier turns. The saved sessions are kept.
+    func startCleanForTest() {
+        restoring = true
+        history = []
+        restoring = false
+        sessionNote = nil
+        foundPaths.removeAll()
+    }
+    #endif
+
     /// Forgets the conversation so far: what Pip remembers, and his bubble.
     /// (Saved conversation files are kept; they're deleted from the menu.)
     func forgetConversation() {
@@ -615,6 +627,9 @@ final class PetAgent: ObservableObject {
 
     /// What the user asked this time — tools that change things check it.
     private var currentRequest = ""
+    /// The request before, when this one says its answer was wrong ("not
+    /// yesterday"): the correction is about that question, not on its own.
+    private var disputedRequest: String?
     /// `collect_files` calls this request that found nothing.
     private var emptyCollects = 0
     /// When this request started, and the files its own searches found.
@@ -855,9 +870,11 @@ final class PetAgent: ObservableObject {
         startNewDayIfNeeded()
         // "wrong, it's the 26th": the answer before is marked, so memory
         // (search, summaries) stops repeating it.
+        disputedRequest = nil
         if ConversationStore.verdict(of: text) == .wrong {
             ConversationStore.shared.disputeLastAnswer(day: sessionDay)
             ActivityLog.write(.system, "conversation: the last answer was marked wrong")
+            if !currentRequest.isEmpty { disputedRequest = currentRequest }
         }
         currentRequest = text
         emptyCollects = 0
@@ -1205,6 +1222,23 @@ final class PetAgent: ObservableObject {
     /// to put files somewhere, it's a search.
     private func tool(_ called: String, _ given: [String: Any]) -> (name: String, arguments: [String: Any]) {
         let resolved = Self.resolve(called, given)
+        // "my latest flight details": a question about what a file says, not
+        // which files changed — "latest" read as a time sent it to
+        // recent_files. Asked about something beyond the files themselves
+        // (what's left once the asking, the time and the tool's own words
+        // are gone), the files are searched for the answer.
+        if resolved.name == "recent_files" {
+            let own = Set(Tokens.query("file files work working worked open opened change changed edit edited "
+                                       + "do did doing modify modified touch touched save saved"))
+            let folder = Set(Tokens.query(resolved.arguments["folder"] as? String ?? ""))
+            // "not yesterdy" after "when do I fly home?" asks that
+            // question again, so it's searched with it: alone, "not
+            // yesterdy" found Flutter release notes.
+            let asked = disputedRequest.map { $0 + " " + currentRequest } ?? currentRequest
+            let subject = QueryParse(asked).required.filter { !own.contains($0) && !folder.contains($0) }
+            if !subject.isEmpty { return ("ask_files", ["question": asked]) }
+            return resolved
+        }
         guard resolved.name == "collect_files",
               Set(Tokens.of(currentRequest)).isDisjoint(with: ["put", "copy", "move", "collect", "gather", "folder", "into"])
         else { return resolved }
@@ -1214,7 +1248,8 @@ final class PetAgent: ObservableObject {
     private func perform(_ called: String, _ given: [String: Any], fromUser: Bool = false) async -> String {
         let (name, arguments) = tool(called, given)
         if name != Self.resolve(called, given).name {
-            ActivityLog.write(.blocked, "\(called) → \(name): the user asked to see files")
+            ActivityLog.write(.blocked, "\(called) → \(name): "
+                              + (name == "ask_files" ? "the user asked what a file says" : "the user asked to see files"))
         }
         ActivityLog.write(.tool, "\(name) \(QwenChat.json(arguments))")
         if !fromUser, let stop = loopGuard(name, arguments) {
@@ -1488,8 +1523,8 @@ final class PetAgent: ObservableObject {
             return await MacControl.nudgeVolume(up: text("direction").lowercased() != "down")
         case "mute":
             return await MacControl.setMuted(flag("on"))
-        case "tell_time":
-            return "It's \(Self.now())."
+        case "calculate", "tell_time":
+            return Calculator.run(kind: name == "tell_time" ? "now" : text("kind"), expression: text("expression"))
         case "switch_to_app":
             return MacControl.switchTo(text("name"))
         case "quit_app":

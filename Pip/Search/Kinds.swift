@@ -90,6 +90,10 @@ enum Kinds {
     static func match(_ kind: String?, asked: String) -> Int? {
         guard let kind, !kind.isEmpty else { return nil }
         if kind == asked { return 2 }
-        return head(kind) == head(asked) ? 1 : 0
+        if head(kind) == head(asked) { return 1 }
+        // The thing asked for names the kind: a "pitch deck" is a pitch, a
+        // "flight ticket" is about a (return) flight.
+        if kind.split(separator: " ").contains(Substring(head(asked))) { return 1 }
+        return 0
     }
 }

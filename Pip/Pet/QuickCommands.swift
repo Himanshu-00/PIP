@@ -54,6 +54,17 @@ enum QuickCommands {
             }
         }
 
+        // --- Sums and unit conversions: counted, no model, no web (before
+        // the comma check: "1,250 * 12"). Money between currencies isn't
+        // here — rates change, so it stays a web question. ---
+        if text.range(of: #"\d\s*(?:[+*/^×÷%x-]|% of)\s*[\d(]|\d\s*%"#, options: .regularExpression) != nil,
+           Calculator.math(text) != nil {
+            return Command(tool: "calculate", arguments: ["kind": "math", "expression": text])
+        }
+        if Calculator.convert(text) != nil {
+            return Command(tool: "calculate", arguments: ["kind": "convert", "expression": text])
+        }
+
         // --- Screenshots on the Desktop into a folder (before the comma
         // check: speech writes "to the folder, called screenshots"). The
         // model invented paths for this twice and moved the wrong 30. ---
@@ -111,7 +122,7 @@ enum QuickCommands {
 
         // --- Time and battery ---
         if matches(text, #"^(?:what(?:'s| is) the )?(?:time|date)(?: is it)?(?: now)?$"#) || matches(text, #"^what (?:time|day) is it(?: now| today)?$"#) {
-            return Command(tool: "tell_time", arguments: [:])
+            return Command(tool: "calculate", arguments: ["kind": "now"])
         }
         if matches(text, #"^(?:how much )?battery(?: level| left| status)?$"#) || matches(text, #"^how much battery(?: do i have)?(?: left)?$"#) {
             return Command(tool: "battery_status", arguments: [:])
@@ -205,7 +216,9 @@ enum QuickCommands {
         guard !personal.contains(where: padded.contains) else { return nil }
         // Conversions and sums go to the web too (owner: "all conversions or
         // questions always go through the web"): rates change, and the
-        // results check the model's arithmetic.
+        // results check the model's arithmetic. Since 2026-12-01 (owner: one
+        // calculate tool) sums and unit conversions are counted first, in
+        // `match`; what reaches here is money and units `Calculator` can't read.
         if text.hasPrefix("convert ")
             || text.range(of: #"^[\d.,]+\s*[a-z$€£¥₹%°]+[a-z.]*\s+(?:to|in|into)\s+[a-z$€£¥₹°]+"#, options: .regularExpression) != nil
             || text.range(of: #"^how many \w+ (?:in|are in|is in) "#, options: .regularExpression) != nil
@@ -229,7 +242,9 @@ enum QuickCommands {
             || ["who", "what", "whats", "when", "where", "why", "how", "which", "is", "are", "was", "were", "does",
                 "did", "do", "can", "could", "should", "tell", "explain", "describe", "define"].contains(words.first ?? "")
         let leaning: Set<String> = ["he", "she", "her", "his", "him", "they", "them", "their", "its", "these", "those",
-                                    "more", "another", "else", "other", "also"]
+                                    "more", "another", "else", "other", "also",
+                                    // "how long till then?" — the date in the last answer.
+                                    "then"]
         guard question, words.count >= 3, !words.contains(where: leaning.contains) else { return nil }
         return text
     }

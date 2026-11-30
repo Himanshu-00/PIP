@@ -266,12 +266,13 @@ actor LocalBrain {
     /// `onPartial` receives the reply as it's written, so the bubble (and
     /// the voice) can start before the answer is finished. It stops being
     /// called if the reply turns out to be a tool call, which isn't for show.
-    func chat(messages: [[String: Any]], tools: [[String: Any]],
+    func chat(messages: [[String: Any]], tools: [[String: Any]], aside: Bool = false,
               onPartial: (@Sendable (String) -> Void)? = nil) throws -> OllamaClient.Reply {
         unloadTask?.cancel()
         defer { scheduleUnload() }
         try MLXGate.locked { try load() }
         guard let model, let tokenizer else { throw Failure(message: "My brain didn't load.") }
+        if aside { return answerAside(messages: messages, model: model, tokenizer: tokenizer) }
         let started = Date()
 
         let headerText = QwenChat.header(messages: messages, tools: tools)
@@ -320,6 +321,30 @@ actor LocalBrain {
               newTokens.count, bodyTokens.count - newTokens.count, read.timeIntervalSince(started),
               output.count, writeSeconds, writeSeconds > 0 ? Double(output.count) / writeSeconds : 0))
 
+        let parsed = QwenChat.parse(tokenizer.decode(output))
+        return OllamaClient.Reply(content: parsed.content, toolCalls: parsed.calls, raw: parsed.raw)
+    }
+
+    /// A short request beside the conversation (`aside`): read into a cache
+    /// of its own, so Pip's instructions and the conversation stay read.
+    /// Asked mid-answer through the shared cache, ask_files' 19-token
+    /// rewrite threw out the 3,883-token instructions, and the answer after
+    /// it spent 50 s reading them again.
+    private func answerAside(messages: [[String: Any]], model: any ChatLanguageModel,
+                             tokenizer: QwenTokenizer) -> OllamaClient.Reply {
+        let started = Date()
+        var text = QwenChat.header(messages: messages, tools: []) + QwenChat.conversation(messages: messages)
+        if spec.hybridThinking, text.hasSuffix("<|im_start|>assistant\n") { text += "<think>\n\n</think>\n\n" }
+        let tokens = tokenizer.encode(text)
+        let cache = model.newCache()
+        // All but the last token read; the last starts the reply.
+        prefill(Array(tokens.dropLast()), model: model, cache: cache)
+        let read = Date()
+        let output = generate(model: model, cache: cache, input: Array(tokens.suffix(1)),
+                              stop: [tokenizer.endOfTurn, tokenizer.endOfText]) { _ in true }
+        let seconds = Date().timeIntervalSince(read)
+        ActivityLog.write(.brain, String(format: "aside: read %ld tokens in %.2fs, wrote %ld in %.2fs",
+                                         tokens.count, read.timeIntervalSince(started), output.count, seconds))
         let parsed = QwenChat.parse(tokenizer.decode(output))
         return OllamaClient.Reply(content: parsed.content, toolCalls: parsed.calls, raw: parsed.raw)
     }

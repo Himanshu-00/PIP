@@ -342,6 +342,7 @@ final class SearchController: ObservableObject {
         shown = []
         kinds = [:]
         aboutWords = [:]
+        lineKinds = [:]
         captionWords = [:]
         // From the words as said (Pip's finder strips "in": "papers data f"
         // read as data). A format ("pdf about …") is a filter, not a kind.
@@ -408,6 +409,12 @@ final class SearchController: ObservableObject {
                 // Typos in words no file holds: the index's own closest word.
                 if let fixed = await self.corrected(words) {
                     ActivityLog.write(.search, "corrected \"\(words.joined(separator: " "))\" → \"\(fixed.joined(separator: " "))\"")
+                    // A file must hold the word meant, not the typo no file
+                    // holds: kept, "return pert" lifted nothing and
+                    // the ticket stayed under a PAN card photo.
+                    let fixes = Dictionary(zip(words, fixed), uniquingKeysWith: { first, _ in first })
+                    self.strictWords = self.strictWords.map { fixes[$0] ?? $0 }
+                    self.coverage = [:]
                     await self.addStoreMatches(words: fixed, query: text)
                     guard !Task.isCancelled, self.query == text else { return }
                     await self.addSemanticMatches(query: fixed.joined(separator: " "), as: text)
@@ -657,7 +664,7 @@ final class SearchController: ObservableObject {
     /// Code below documents unless code was asked for.
     private func applyKindPreference() {
         guard !wantsCode else { return }
-        for index in pool.indices where DirectScan.codeKinds.contains(pool[index].url.pathExtension.lowercased()) {
+        for index in pool.indices where Self.isCode(pool[index].url) {
             pool[index].score -= 0.6
         }
         pool.sort { $0.score > $1.score }
@@ -695,16 +702,34 @@ final class SearchController: ObservableObject {
         var anyFull = false
         for index in pool.indices {
             if !pool[index].matchesAll { pool[index].matchesAll = covers(pool[index]) }
+            if pool[index].matchesAll, holdsByChance(pool[index]) { pool[index].matchesAll = false }
+            // Code holds "return", "type", "class"… as its own keywords, and
+            // identifiers start with anything ("flightShuttleBuilder"): unless
+            // code was asked for, holding the words there means nothing.
+            // ("when is my return flight" → server.py, heroes.dart.)
+            if pool[index].matchesAll, !wantsCode,
+               Self.isCode(pool[index].url) {
+                pool[index].matchesAll = false
+            }
             if pool[index].matchesAll, kindFits(pool[index]) { anyFull = true }
         }
         guard anyFull else { return }
+        // The words found no file of the kind asked for ("return flight": two
+        // photos of an exam say both; the ticket, filed "flight ticket",
+        // never says "return"): then being filed as that kind counts as
+        // holding them. Only then — when a file of the kind holds the words
+        // too, the words decide ("rent receipts").
+        let wordsMissKind = askedKind != nil
+            && !pool.contains { $0.matchesAll && isAskedKind($0.url) }
+        let filed = wordsMissKind ? Set(pool.filter { !$0.isImage && isAskedKind($0.url) }.map(\.url)) : []
         let wantsImages = !wantedKinds.isEmpty
             && wantedKinds.allSatisfy { ["png", "jpg", "jpeg", "heic", "gif", "webp", "tiff"].contains($0) }
         // Asked for pictures, a photo that clearly looks like it counts too —
         // once some file holds every word: with a typo none does, and the
         // order stays the ranker's.
         for index in pool.indices
-        where (pool[index].matchesAll || (wantsPictures && pool[index].looks > 0)) && kindFits(pool[index]) {
+        where (pool[index].matchesAll || filed.contains(pool[index].url) || (wantsPictures && pool[index].looks > 0))
+            && kindFits(pool[index]) {
             var lift = 100.0
             // Spotlight says every word is in it but our index saw none: buried in
             // something huge. Half the lift.
@@ -739,11 +764,35 @@ final class SearchController: ObservableObject {
         pool.sort { $0.score > $1.score }
     }
 
+    /// Source code, also inside a wrapper: "main.dart.tmpl", "app.py.bak".
+    nonisolated static func isCode(_ url: URL) -> Bool {
+        DirectScan.codeKinds.contains(url.pathExtension.lowercased())
+            || DirectScan.codeKinds.contains(url.deletingPathExtension().pathExtension.lowercased())
+    }
+
+    /// Holds every word only because it holds nearly every word: a
+    /// dictionary, a vocabulary, a dataset ("return flight perth darwin"
+    /// in en.txt). Pip's description, its kind and its name share none of
+    /// the query's words, and the words lie far apart in the text. Unknown
+    /// when the file isn't described yet: then it isn't by chance.
+    private func holdsByChance(_ candidate: Candidate) -> Bool {
+        // Two words or more: one word ("papers") is in a dictionary as much
+        // as in anything, and it's the kind that decides there.
+        guard strictWords.count >= 2, candidate.matchesAll, !candidate.wordsNear, !candidate.isImage,
+              let about = aboutWords[candidate.url.path], !about.isEmpty else { return false }
+        let own = about.union(Tokens.of(candidate.displayName + " " + (candidate.pdfTitle ?? "") + " "
+                                        + (kinds[candidate.url.path] ?? "")))
+        let shares = strictWords.contains { word in
+            own.contains(word) || own.contains { $0.hasPrefix(word) } || Tokens.plainForm(word).map(own.contains) == true
+        }
+        return !shares
+    }
+
     /// "latest": newest first among close matches; code keeps its place.
     private func applyLatest() {
         guard parsed.latest, let best = pool.first?.score, best > 0 else { return }
         let slots = pool.indices.filter {
-            pool[$0].score >= best * 0.5 && !DirectScan.codeKinds.contains(pool[$0].url.pathExtension.lowercased())
+            pool[$0].score >= best * 0.5 && !Self.isCode(pool[$0].url)
         }
         guard slots.count > 1 else { return }
         let newestFirst = slots.map { pool[$0] }.sorted { ($0.modified ?? .distantPast) > ($1.modified ?? .distantPast) }
@@ -1169,6 +1218,10 @@ final class SearchController: ObservableObject {
     private var kinds: [String: String] = [:]
     /// The words of Pip's description, for what a file is about.
     private var aboutWords: [String: Set<String>] = [:]
+    /// The kind Pip's description itself names (`Kinds.fromLine`: "Multi
+    /// Subject DreamBooth training script" → "training script"); nil inside
+    /// when it names none.
+    private var lineKinds: [String: String?] = [:]
     /// The words of a picture's caption — what it shows, not text in it.
     private var captionWords: [String: Set<String>] = [:]
     /// The kind the query asks for ("can you list all research papers" →
@@ -1213,21 +1266,38 @@ final class SearchController: ObservableObject {
 
     /// Kinds, descriptions and captions for the best of the pool.
     private func loadKinds() async {
-        let paths = pool.prefix(150).map(\.url.path).filter { aboutWords[$0] == nil && captionWords[$0] == nil }
+        // And every file holding all the words, wherever it sits: the strict
+        // lift needs its description to tell a word list from a match.
+        // And the group asked for: its descriptions can contradict its kinds.
+        let group = askedKind == nil ? [] : pool.map(\.url.path).filter { kinds[$0]?.isEmpty == false }
+        let paths = Array(Set(pool.prefix(150).map(\.url.path) + pool.filter(\.matchesAll).map(\.url.path) + group))
+            .filter { aboutWords[$0] == nil && captionWords[$0] == nil }
         guard !paths.isEmpty else { return }
         let notes = await ContentStore.shared.notes(for: paths)
         for path in paths {
             let note = notes[path]
             if kinds[path] == nil { kinds[path] = note?.kind ?? "" }
             aboutWords[path] = note?.about.map { Set(Tokens.of($0)) } ?? []
+            lineKinds[path] = note?.about.flatMap(Kinds.fromLine)
             if let caption = note?.caption { captionWords[path] = Set(Tokens.of(caption)) }
         }
     }
 
     /// How a file's kind answers the search (`Kinds.match`): 2, 1, 0 or nil.
+    /// Pip's description has a say too: when it names the kind asked for
+    /// ("Official transcript for …" filed as "academic transcript") that
+    /// counts; when it names another thing and never says the stored kind's
+    /// word ("DreamBooth training script" filed as "research paper", from
+    /// its folder's name), the description is believed over the kind.
     private func kindMatch(_ url: URL) -> Int? {
         guard let wanted = askedKind else { return nil }
-        return Kinds.match(kinds[url.path], asked: wanted)
+        let stored = Kinds.match(kinds[url.path], asked: wanted)
+        guard let line = lineKinds[url.path] ?? nil, let fromLine = Kinds.match(line, asked: wanted) else { return stored }
+        guard let kind = kinds[url.path], !kind.isEmpty else { return fromLine }
+        let head = Kinds.head(kind)
+        let said = aboutWords[url.path]?.contains { $0 == head || $0.hasPrefix(head) } ?? true
+        if Kinds.head(line) != head, !said { return fromLine }
+        return max(stored ?? 0, fromLine)
     }
 
     /// A screen capture: named so by macOS, or captioned as one.
@@ -1245,7 +1315,7 @@ final class SearchController: ObservableObject {
     func fitsAskedKind(_ url: URL) -> Bool {
         guard let wanted = askedKind else { return true }
         if let match = kindMatch(url) { return match > 0 }
-        if DirectScan.codeKinds.contains(url.pathExtension.lowercased()) { return wantsCode }
+        if Self.isCode(url) { return wantsCode }
         guard Candidate.imageKinds.contains(url.pathExtension.lowercased()) else { return true }
         let head = Kinds.head(wanted)
         return captionWords[url.path]?.contains { Tokens.stem($0) == head || $0.hasPrefix(head) } ?? false
@@ -1253,6 +1323,14 @@ final class SearchController: ObservableObject {
 
     /// Filed under the kind the last search asked for (or the same thing).
     func isAskedKind(_ url: URL) -> Bool { (kindMatch(url) ?? 0) > 0 }
+
+    /// Filed under the very kind asked for ("rent receipt"), not only the
+    /// same thing ("visa receipt") — any kind of it when only the thing was
+    /// asked ("receipts").
+    func isExactAskedKind(_ url: URL) -> Bool {
+        guard let match = kindMatch(url) else { return false }
+        return match == 2 || (match == 1 && !(askedKind ?? "").contains(" "))
+    }
 
     /// The group first: a file filed under the kind asked for goes up (the
     /// same kind most, "research paper"; then the same thing, "exam
@@ -1640,10 +1718,15 @@ final class SearchController: ObservableObject {
             timeHint = hint
             run(text)
         }
-        let best = ranked.first?.score ?? 0
+        // A word list that holds the words by chance (a dictionary) isn't
+        // something to answer from, wherever it ranked. (A search handed
+        // over early may not have its descriptions yet.)
+        await loadKinds()
+        let kept = ranked.filter { !holdsByChance($0) }
+        let best = kept.first?.score ?? 0
         // A third of the best — but a file filed under the kind asked for
         // stays ("papers": the one named "…-Paper.pdf" isn't more of a paper).
-        return best > 0 ? ranked.filter { $0.score >= best * 0.33 || isAskedKind($0.url) } : ranked
+        return best > 0 ? kept.filter { $0.score >= best * 0.33 || isAskedKind($0.url) } : kept
     }
 
     /// Hands the waiting caller what's ranked now. Called when a run ends,

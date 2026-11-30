@@ -42,11 +42,44 @@ final class DocumentNotes {
     private static let system = "You file the user's files so they can find and group them. "
         + "Reply with exactly the two lines asked for."
     /// The kind (stored, `Kinds`) and the line about it.
-    private static let question = "Reply with two lines.\n"
+    private static let question = "Reply with three lines.\n"
         + "Kind: what kind of file this is, in one to three words — the folder a person would file it in. "
         + "Be specific about what it is, not its topic: a research paper and an exam paper are different kinds.\n"
         + "About: in 4 to 10 words, the kind then \"on\", \"for\" or \"from\" and what it's about.\n"
+        + factsAsk + "\n"
         + "Don't mention the file format. No names of people, no full stop."
+    /// The facts line (`ContentStore` `documents.facts`): what a person would
+    /// later ask the file for, in plain words, so a question finds it by
+    /// what it says ("when do I fly home" → a ticket that never
+    /// says "home").
+    private static let factsAsk = "Facts: what someone would later ask this file for — dates, times, places, "
+        + "amounts with currency, periods, reference or booking numbers — as \"what: value\" pairs separated by "
+        + "\"; \", at most 8, values copied exactly from the text. Each \"what\" says what the value is for, with "
+        + "its place or item (\"leaves Perth for Darwin\", \"rent per month\", \"payment due\"), never just "
+        + "\"date\" or \"amount\". Leave out what it doesn't hold. Write \"none\" if it holds none "
+        + "(code, notes, articles, papers)."
+    /// For a file described before facts were kept: the facts line alone.
+    private static let factsQuestion = "Reply with one line.\n" + factsAsk + "\nNo names of people."
+    /// How much of a document the brain reads to describe it: facts sit
+    /// past the opening (a ticket's flights come after the booking notice).
+    private static let readLength = 1_800
+
+    /// "none", "n/a" … → '' (read, holds none); otherwise the pairs, trimmed.
+    static func cleanFacts(_ line: String?) -> String? {
+        guard let line else { return nil }
+        let value = line.trimmingCharacters(in: CharacterSet(charactersIn: " .\"'*"))
+        let letters = value.lowercased().filter(\.isLetter)
+        let empty: Set<String> = ["none", "na", "nothing", "nofacts", "notgiven", "unknown"]
+        if letters.isEmpty || empty.contains(letters) { return "" }
+        // "Amount: none": a pair it doesn't hold is left out.
+        let pairs = value.components(separatedBy: ";").map { $0.trimmingCharacters(in: .whitespaces) }.filter { pair in
+            guard let colon = pair.firstIndex(of: ":") else { return !pair.isEmpty }
+            let said = pair[pair.index(after: colon)...].lowercased().filter { $0.isLetter || $0.isNumber }
+            return !said.isEmpty && !empty.contains(said)
+        }
+        guard !pairs.isEmpty else { return "" }
+        return String(pairs.joined(separator: "; ").prefix(400))
+    }
     /// For a kind read from an older description: the kind alone.
     private static let kindQuestion = "What kind of file is this, in one to three words — the folder a person "
         + "would file it in? Be specific about what it is, not its topic: a research paper and an exam paper are "
@@ -104,7 +137,8 @@ final class DocumentNotes {
             for document in batch {
                 guard !Task.isCancelled, let self, !self.pipInUse() else { break }
                 guard let described = await Self.describe(document), !Task.isCancelled else { break }
-                if await self.save(document, about: described.about, kind: described.kind) { each(document.path) }
+                if await self.save(document, about: described.about, kind: described.kind,
+                                   facts: described.facts) { each(document.path) }
             }
         }
     }
@@ -122,21 +156,36 @@ final class DocumentNotes {
         var wrote = 0
         for document in batch {
             guard !Task.isCancelled, let described = await Self.describe(document) else { break }
-            if await save(document, about: described.about, kind: described.kind) { wrote += 1 }
+            if await save(document, about: described.about, kind: described.kind, facts: described.facts) { wrote += 1 }
         }
         return wrote
     }
 
     /// Saves a description, into the searchable text and meaning too. True if written.
-    private func save(_ document: ContentStore.Undescribed, about: String, kind: String?) async -> Bool {
+    private func save(_ document: ContentStore.Undescribed, about: String, kind: String?, facts: String?) async -> Bool {
         surfaced.removeAll { $0 == document.path }
         guard let saved = await ContentStore.shared.setAbout(path: document.path, modified: document.modified,
-                                                             about: about, kind: kind) else { return false }
+                                                             about: about, kind: kind, facts: facts) else { return false }
         FileNoteCache.shared.forget(document.path)
         guard !about.isEmpty else { return false }
         await SemanticIndex.shared.add(path: document.path, modified: document.modified,
                                        title: saved.title, text: saved.text, replace: true)
-        ActivityLog.write(.search, "described \((document.path as NSString).lastPathComponent): \(about) [\(kind ?? "-")]")
+        // The facts themselves stay out of the log: they're the user's.
+        let count = facts.map { $0.isEmpty ? 0 : $0.components(separatedBy: "; ").count } ?? 0
+        ActivityLog.write(.search, "described \((document.path as NSString).lastPathComponent): \(about) [\(kind ?? "-")], \(count) facts")
+        return true
+    }
+
+    /// Facts for one document described before they were kept. True if written.
+    private func saveFacts(_ document: ContentStore.ToReadFacts, _ facts: String) async -> Bool {
+        surfaced.removeAll { $0 == document.path }
+        guard let saved = await ContentStore.shared.setFacts(path: document.path, modified: document.modified,
+                                                             facts: facts) else { return false }
+        FileNoteCache.shared.forget(document.path)
+        if !facts.isEmpty {
+            await SemanticIndex.shared.add(path: document.path, modified: document.modified,
+                                           title: saved.title, text: saved.text, replace: true)
+        }
         return true
     }
 
@@ -157,7 +206,8 @@ final class DocumentNotes {
     /// True while there are documents left (so the caller knows to wait).
     func hasWork() async -> Bool {
         if await ContentStore.shared.undescribedCount() > 0 { return true }
-        return await ContentStore.shared.kindsToRecheckCount() > 0
+        if await ContentStore.shared.kindsToRecheckCount() > 0 { return true }
+        return await ContentStore.shared.factsToReadCount() > 0
     }
 
     private func run() async {
@@ -172,7 +222,7 @@ final class DocumentNotes {
                 guard let described = await Self.describe(document) else { break }
                 // Cancelled mid-line: the half-written one isn't kept.
                 guard !Task.isCancelled else { break }
-                if await save(document, about: described.about, kind: described.kind) {
+                if await save(document, about: described.about, kind: described.kind, facts: described.facts) {
                     wrote += 1
                     seconds.append(Date().timeIntervalSince(started))
                 }
@@ -197,6 +247,20 @@ final class DocumentNotes {
             filed += kinds.count
             ActivityLog.write(.search, "kinds: filed \(filed) (\(await ContentStore.shared.kindsToRecheckCount()) left) — "
                               + kinds.prefix(3).map { "\(($0.path as NSString).lastPathComponent): \($0.kind)" }.joined(separator: ", "))
+        }
+        // Then facts for files described before they were kept (surfaced first).
+        var read = 0, held = 0
+        while !Task.isCancelled, canWork {
+            let batch = await ContentStore.shared.factsToRead(first: surfaced, limit: 8)
+            guard !batch.isEmpty else { break }
+            for document in batch {
+                guard !Task.isCancelled, canWork, let facts = await Self.facts(of: document), !Task.isCancelled else { break }
+                if await saveFacts(document, facts) {
+                    read += 1
+                    if !facts.isEmpty { held += 1 }
+                }
+            }
+            ActivityLog.write(.search, "facts: read \(read), \(held) hold some (\(await ContentStore.shared.factsToReadCount()) left)")
         }
         if !Task.isCancelled { stop() }
     }
@@ -223,7 +287,7 @@ final class DocumentNotes {
 
     /// One line about the document and its kind; ("", nil) when there's
     /// nothing to say (so it isn't tried again); nil if the brain failed.
-    static func describe(_ document: ContentStore.Undescribed) async -> (about: String, kind: String?)? {
+    static func describe(_ document: ContentStore.Undescribed) async -> (about: String, kind: String?, facts: String?)? {
         let url = URL(fileURLWithPath: document.path)
         let folder = url.deletingLastPathComponent()
         let home = NSHomeDirectory()
@@ -232,8 +296,8 @@ final class DocumentNotes {
             .sorted().prefix(8).joined(separator: ", ")
         let opening = document.text
             .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
-            .prefix(700)
-        guard opening.count >= 20 || document.title != nil else { return ("", nil) }
+            .prefix(readLength)
+        guard opening.count >= 20 || document.title != nil else { return ("", nil, "") }
         var lines = ["File: \(url.lastPathComponent)",
                      "Folder: " + folder.path.replacingOccurrences(of: home, with: "~")]
         if !neighbours.isEmpty { lines.append("Next to it: \(neighbours)") }
@@ -242,7 +306,7 @@ final class DocumentNotes {
         lines.append("It starts: \(opening)")
         let messages: [[String: Any]] = [["role": "system", "content": system],
                                          ["role": "user", "content": lines.joined(separator: "\n") + "\n\n" + question]]
-        guard let reply = try? await LocalBrain.shared.chat(messages: messages, tools: []) else { return nil }
+        guard let reply = try? await LocalBrain.shared.chat(messages: messages, tools: [], aside: true) else { return nil }
         let replyLines = OllamaClient.stripThinking(reply.content).split(separator: "\n").map(String.init)
         let clean = { (line: String) in line.trimmingCharacters(in: CharacterSet(charactersIn: " .\"'*")) }
         let value = { (label: String) in
@@ -250,9 +314,35 @@ final class DocumentNotes {
                 .map { clean(String($0.drop { $0 != ":" }.dropFirst())) }
         }
         // Two lines as asked; an older-style single line still works.
-        let about = String((value("about") ?? replyLines.first { !$0.lowercased().hasPrefix("kind") }.map(clean) ?? "").prefix(120))
+        let about = String((value("about") ?? replyLines.first {
+            let line = $0.lowercased()
+            return !line.hasPrefix("kind") && !line.hasPrefix("facts")
+        }.map(clean) ?? "").prefix(120))
         let kind = value("kind").flatMap(Kinds.normalise) ?? Kinds.fromLine(about)
-        return (about, kind)
+        // No facts line: not read for them (nil), so the idle pass asks again.
+        return (about, kind, cleanFacts(value("facts")))
+    }
+
+    /// The facts alone, for a document described before they were kept.
+    /// '' when it holds none; nil if the brain failed.
+    static func facts(of document: ContentStore.ToReadFacts) async -> String? {
+        let url = URL(fileURLWithPath: document.path)
+        let home = NSHomeDirectory()
+        let text = document.text.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .prefix(readLength)
+        guard text.count >= 20 else { return "" }
+        var lines = ["File: \(url.lastPathComponent)",
+                     "Folder: " + url.deletingLastPathComponent().path.replacingOccurrences(of: home, with: "~"),
+                     "What it is: \(document.about)"]
+        if let title = document.title, !title.isEmpty { lines.append("Title: \(title)") }
+        lines.append("It says: \(text)")
+        let messages: [[String: Any]] = [["role": "system", "content": system],
+                                         ["role": "user", "content": lines.joined(separator: "\n") + "\n\n" + factsQuestion]]
+        guard let reply = try? await LocalBrain.shared.chat(messages: messages, tools: [], aside: true) else { return nil }
+        let line = OllamaClient.stripThinking(reply.content).split(separator: "\n").map(String.init)
+            .first { !$0.trimmingCharacters(in: .whitespaces).isEmpty } ?? ""
+        let value = line.replacingOccurrences(of: #"^\s*\**facts\**\s*:"#, with: "", options: [.regularExpression, .caseInsensitive])
+        return cleanFacts(value) ?? ""
     }
 
     /// The kind alone, for a document whose kind was only read from its
@@ -268,7 +358,7 @@ final class DocumentNotes {
         if !opening.isEmpty { lines.append("It starts: \(opening)") }
         let messages: [[String: Any]] = [["role": "system", "content": system],
                                          ["role": "user", "content": lines.joined(separator: "\n") + "\n\n" + kindQuestion]]
-        guard let reply = try? await LocalBrain.shared.chat(messages: messages, tools: []) else { return nil }
+        guard let reply = try? await LocalBrain.shared.chat(messages: messages, tools: [], aside: true) else { return nil }
         let line = OllamaClient.stripThinking(reply.content).split(separator: "\n").first.map(String.init) ?? ""
         let kind = line.replacingOccurrences(of: #"^\s*kind\s*:"#, with: "", options: [.regularExpression, .caseInsensitive])
         return Kinds.normalise(kind)

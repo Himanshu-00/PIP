@@ -170,6 +170,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 ActivityLog.write(.search, "group search done")
             }
         }
+        // `--args -readFacts "/path/a.pdf || /path/b.pdf"`: reads those files'
+        // facts now (not waiting for idle), so an answer check can use them.
+        if let list = UserDefaults.standard.string(forKey: "readFacts"), !list.isEmpty {
+            Task { @MainActor in
+                let paths = list.components(separatedBy: "||").map { $0.trimmingCharacters(in: .whitespaces) }
+                let batch = await ContentStore.shared.factsToRead(first: paths, limit: paths.count)
+                    .filter { paths.contains($0.path) }
+                for document in batch {
+                    guard let facts = await DocumentNotes.facts(of: document) else { break }
+                    if let saved = await ContentStore.shared.setFacts(path: document.path, modified: document.modified,
+                                                                       facts: facts), !facts.isEmpty {
+                        await SemanticIndex.shared.add(path: document.path, modified: document.modified,
+                                                       title: saved.title, text: saved.text, replace: true)
+                    }
+                    ActivityLog.write(.search, "facts for \((document.path as NSString).lastPathComponent): "
+                                      + "\(facts.isEmpty ? 0 : facts.components(separatedBy: "; ").count)")
+                }
+                ActivityLog.write(.search, "read facts done (\(batch.count) of \(paths.count))")
+            }
+        }
         // `--args -describeSample 40`: describes that many documents now (not waiting for idle),
         // a mix from every folder, and logs each line — to judge the descriptions.
         let sample = UserDefaults.standard.integer(forKey: "describeSample")
@@ -191,7 +211,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     guard let described = await DocumentNotes.describe(document) else { break }
                     let about = described.about + " [\(described.kind ?? "-")]"
                     if let saved = await ContentStore.shared.setAbout(path: document.path, modified: document.modified,
-                                                                      about: described.about, kind: described.kind),
+                                                                      about: described.about, kind: described.kind,
+                                                                      facts: described.facts),
                        !described.about.isEmpty {
                         await SemanticIndex.shared.add(path: document.path, modified: document.modified,
                                                        title: saved.title, text: saved.text, replace: true)
@@ -304,6 +325,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let question = UserDefaults.standard.string(forKey: "askPip") {
             Task { @MainActor in
                 try? await Task.sleep(nanoseconds: 3_000_000_000)
+                // `-freshChat YES`: no earlier turns in view (saved ones kept).
+                if UserDefaults.standard.bool(forKey: "freshChat") { self.agent.startCleanForTest() }
                 // `-readAhead YES`: as if ⌥V was pressed first and the question came 30 s later.
                 if UserDefaults.standard.bool(forKey: "readAhead") {
                     self.agent.prewarm(force: true)

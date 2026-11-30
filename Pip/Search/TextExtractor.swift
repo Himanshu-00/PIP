@@ -124,6 +124,22 @@ actor TextExtractor {
         return await extract(candidate, characterLimit: 60_000, pageLimit: 40).text
     }
 
+    /// `deepText`, or nil after `seconds`: one huge or scanned file mustn't
+    /// hold up an answer (a 40-page tax PDF took 68 s). Reading stops at its
+    /// next page once given up on.
+    static func deepText(of candidate: Candidate, within seconds: Double) async -> String? {
+        await withTaskGroup(of: String?.self) { group in
+            group.addTask { await deepText(of: candidate) }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first
+        }
+    }
+
     // MARK: - The actual reading
 
     private static func extract(_ candidate: Candidate,
@@ -212,7 +228,7 @@ actor TextExtractor {
         for index in 0..<min(document.pageCount, pageLimit) {
             guard let page = document.page(at: index), let text = page.string else { continue }
             collected += text + "\n"
-            if collected.count >= characterLimit { break }
+            if collected.count >= characterLimit || Task.isCancelled { break }
         }
 
         var cleaned = clean(collected, limit: characterLimit)
@@ -230,7 +246,7 @@ actor TextExtractor {
             guard let page = document.page(at: index),
                   let image = render(page) else { continue }
             scanned += await ocr(image, characterLimit: characterLimit) + "\n"
-            if scanned.count >= characterLimit { break }
+            if scanned.count >= characterLimit || Task.isCancelled { break }
         }
         cleaned = clean(scanned, limit: characterLimit)
         // A scan's first recognised line is its heading just as much.

@@ -247,6 +247,15 @@ actor ContentStore {
                 guard v2Ready else { return false }
                 return SQLite.exec(db, "CREATE INDEX IF NOT EXISTS files_folder ON files(folder)")
             },
+            // What a document says that someone would ask it for — dates,
+            // places, amounts, reference numbers ("Perth to Darwin, 20 Mar
+            // 2027; flight QF 123") — written by Pip's brain when it reads the
+            // file (`DocumentNotes`). A question is answered from what a file
+            // says, not from the words it was asked in: the ticket never says
+            // "return". NULL = not read for facts yet, '' = holds none.
+            SQLite.Migration(version: 11, name: "documents.facts") {
+                SQLite.addColumn($0, "documents", "facts", "TEXT")
+            },
         ]
     }
 
@@ -903,20 +912,25 @@ actor ContentStore {
         return SQLite.string(statement, 0)
     }
 
-    private func aboutIfCurrent(path: String, stamp: Double) -> String? {
+    private func aboutIfCurrent(path: String, stamp: Double) -> (about: String?, facts: String?)? {
         guard let database else { return nil }
         var statement: OpaquePointer?
         defer { sqlite3_finalize(statement) }
-        guard sqlite3_prepare_v2(database, "SELECT about FROM documents WHERE path = ? AND abs(mtime - ?) < 1",
+        guard sqlite3_prepare_v2(database, "SELECT about, facts FROM documents WHERE path = ? AND abs(mtime - ?) < 1",
                                  -1, &statement, nil) == SQLITE_OK else { return nil }
         SQLite.bind(statement, 1, path)
         sqlite3_bind_double(statement, 2, stamp)
         guard sqlite3_step(statement) == SQLITE_ROW else { return nil }
-        return SQLite.string(statement, 0)
+        return (SQLite.string(statement, 0), SQLite.string(statement, 1))
     }
 
-    /// How a description sits in a document's text: first, like a photo's caption.
-    static func aboutLine(_ about: String) -> String { "About: \(about).\n" }
+    /// How a description sits in a document's text: first, like a photo's
+    /// caption, its facts on the same line (so it's found by them, and the
+    /// one line is all that's taken off when it's rewritten).
+    static func aboutLine(_ about: String, facts: String? = nil) -> String {
+        guard let facts, !facts.isEmpty else { return "About: \(about).\n" }
+        return "About: \(about). Facts: \(facts).\n"
+    }
 
     /// A document Pip hasn't described yet, with what the description is
     /// written from.
@@ -976,7 +990,8 @@ actor ContentStore {
     /// Saves a description and puts it at the front of the document's
     /// searchable text. Returns the new text (for the meaning index), or nil
     /// if the file changed or went away meanwhile.
-    func setAbout(path: String, modified: Date, about: String, kind: String?) -> (title: String?, text: String)? {
+    func setAbout(path: String, modified: Date, about: String, kind: String?,
+                  facts: String? = nil) -> (title: String?, text: String)? {
         open()
         guard ready, let database else { return nil }
         var read: OpaquePointer?
@@ -992,10 +1007,10 @@ actor ContentStore {
         if text.hasPrefix("About: "), let end = text.firstIndex(of: "\n") {
             text = String(text[text.index(after: end)...])
         }
-        if !about.isEmpty { text = Self.aboutLine(about) + text }
+        if !about.isEmpty { text = Self.aboutLine(about, facts: facts) + text }
         var write: OpaquePointer?
         defer { sqlite3_finalize(write) }
-        guard sqlite3_prepare_v2(database, "UPDATE documents SET about = ?, text = ?, kind = ?, kind_by = ? WHERE path = ?",
+        guard sqlite3_prepare_v2(database, "UPDATE documents SET about = ?, text = ?, kind = ?, kind_by = ?, facts = ? WHERE path = ?",
                                  -1, &write, nil) == SQLITE_OK else { return nil }
         SQLite.bind(write, 1, about)
         SQLite.bind(write, 2, text)
@@ -1004,7 +1019,90 @@ actor ContentStore {
         } else {
             sqlite3_bind_null(write, 3); sqlite3_bind_null(write, 4)
         }
-        SQLite.bind(write, 5, path)
+        if let facts { SQLite.bind(write, 5, facts) } else { sqlite3_bind_null(write, 5) }
+        SQLite.bind(write, 6, path)
+        sqlite3_step(write)
+        indexV2(path: path, title: title, headings: headings, text: text)
+        return (title, text)
+    }
+
+    /// A described document not yet read for its facts, with what they're
+    /// read from: surfaced ones first, then newest.
+    struct ToReadFacts: Sendable {
+        var path: String
+        var modified: Date
+        var about: String
+        var title: String?
+        var text: String
+    }
+
+    private static let factsSQL = "about IS NOT NULL AND about != '' AND facts IS NULL AND mtime <> -1"
+
+    func factsToRead(first: [String], limit: Int) -> [ToReadFacts] {
+        open()
+        guard ready, let database else { return [] }
+        var out: [ToReadFacts] = []
+        func rows(_ sql: String, bind: (OpaquePointer?) -> Void) {
+            var statement: OpaquePointer?
+            defer { sqlite3_finalize(statement) }
+            guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK else { return }
+            bind(statement)
+            while sqlite3_step(statement) == SQLITE_ROW, out.count < limit {
+                guard let path = SQLite.string(statement, 0), !out.contains(where: { $0.path == path }) else { continue }
+                var text = SQLite.string(statement, 4) ?? ""
+                if text.hasPrefix("About: "), let end = text.firstIndex(of: "\n") {
+                    text = String(text[text.index(after: end)...])
+                }
+                out.append(ToReadFacts(path: path, modified: Date(timeIntervalSince1970: sqlite3_column_double(statement, 1)),
+                                       about: SQLite.string(statement, 2) ?? "", title: SQLite.string(statement, 3),
+                                       text: text))
+            }
+        }
+        let select = "SELECT path, mtime, about, title, substr(text, 1, 2600) FROM documents WHERE \(Self.factsSQL)"
+        for path in first where out.count < limit {
+            rows(select + " AND path = ?") { SQLite.bind($0, 1, path) }
+        }
+        if out.count < limit { rows(select + " ORDER BY mtime DESC LIMIT \(limit * 2)") { _ in } }
+        return out
+    }
+
+    func factsToReadCount() -> Int {
+        open()
+        guard ready, let database else { return 0 }
+        var statement: OpaquePointer?
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_prepare_v2(database, "SELECT count(*) FROM documents WHERE \(Self.factsSQL)", -1, &statement, nil) == SQLITE_OK,
+              sqlite3_step(statement) == SQLITE_ROW else { return 0 }
+        return Int(sqlite3_column_int64(statement, 0))
+    }
+
+    /// Saves a document's facts ('' = none) onto its description line.
+    /// Returns the new text (for the meaning index), or nil if the file
+    /// changed meanwhile.
+    func setFacts(path: String, modified: Date, facts: String) -> (title: String?, text: String)? {
+        open()
+        guard ready, let database else { return nil }
+        var read: OpaquePointer?
+        defer { sqlite3_finalize(read) }
+        guard sqlite3_prepare_v2(database, "SELECT about, title, headings, text FROM documents WHERE path = ? AND abs(mtime - ?) < 1",
+                                 -1, &read, nil) == SQLITE_OK else { return nil }
+        SQLite.bind(read, 1, path)
+        sqlite3_bind_double(read, 2, modified.timeIntervalSince1970)
+        guard sqlite3_step(read) == SQLITE_ROW, let about = SQLite.string(read, 0), !about.isEmpty else { return nil }
+        let title = SQLite.string(read, 1)
+        let headings = SQLite.string(read, 2)
+        var text = SQLite.string(read, 3) ?? ""
+        if text.hasPrefix("About: "), let end = text.firstIndex(of: "\n") {
+            text = String(text[text.index(after: end)...])
+        }
+        text = Self.aboutLine(about, facts: facts) + text
+        var write: OpaquePointer?
+        defer { sqlite3_finalize(write) }
+        guard sqlite3_prepare_v2(database, "UPDATE documents SET text = ?, facts = ? WHERE path = ?",
+                                 -1, &write, nil) == SQLITE_OK else { return nil }
+        SQLite.bind(write, 1, text)
+        SQLite.bind(write, 2, facts)
+        SQLite.bind(write, 3, path)
         sqlite3_step(write)
         indexV2(path: path, title: title, headings: headings, text: text)
         return (title, text)
@@ -1019,6 +1117,8 @@ actor ContentStore {
         var title: String?
         var caption: String?
         var opening: String
+        /// What it says that someone would ask it for (`DocumentNotes`).
+        var facts: String? = nil
     }
 
     func notes(for paths: [String]) -> [String: Note] {
@@ -1027,7 +1127,7 @@ actor ContentStore {
         var out: [String: Note] = [:]
         var statement: OpaquePointer?
         defer { sqlite3_finalize(statement) }
-        guard sqlite3_prepare_v2(database, "SELECT about, title, caption, substr(text, 1, 400), kind FROM documents WHERE path = ?",
+        guard sqlite3_prepare_v2(database, "SELECT about, title, caption, substr(text, 1, 400), kind, facts FROM documents WHERE path = ?",
                                  -1, &statement, nil) == SQLITE_OK else { return [:] }
         for path in paths {
             sqlite3_reset(statement)
@@ -1040,7 +1140,8 @@ actor ContentStore {
             out[path] = Note(about: SQLite.string(statement, 0).flatMap { $0.isEmpty ? nil : $0 },
                              kind: SQLite.string(statement, 4).flatMap { $0.isEmpty ? nil : $0 },
                              title: SQLite.string(statement, 1), caption: SQLite.string(statement, 2),
-                             opening: opening)
+                             opening: opening,
+                             facts: SQLite.string(statement, 5).flatMap { $0.isEmpty ? nil : $0 })
         }
         return out
     }
@@ -1442,16 +1543,18 @@ actor ContentStore {
         // A photo read again at the same date keeps its caption; a changed
         // one is captioned again.
         let caption = captionIfCurrent(path: path, stamp: modified?.timeIntervalSince1970 ?? 0)
-        let about = aboutIfCurrent(path: path, stamp: modified?.timeIntervalSince1970 ?? 0)
+        let current = aboutIfCurrent(path: path, stamp: modified?.timeIntervalSince1970 ?? 0)
+        let about = current?.about
+        let facts = current?.facts
         var text = text
         if let caption, !caption.isEmpty, !text.hasPrefix("Photo: ") { text = Self.captionLine(caption) + text }
-        if let about, !about.isEmpty, !text.hasPrefix("About: ") { text = Self.aboutLine(about) + text }
+        if let about, !about.isEmpty, !text.hasPrefix("About: ") { text = Self.aboutLine(about, facts: facts) + text }
 
         var statement: OpaquePointer?
         defer { sqlite3_finalize(statement) }
         let sql = """
-            INSERT INTO documents (path, mtime, title, text, read_at, headings, caption, about)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO documents (path, mtime, title, text, read_at, headings, caption, about, facts)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(path) DO UPDATE SET
                 mtime = excluded.mtime,
                 title = excluded.title,
@@ -1460,7 +1563,8 @@ actor ContentStore {
                 headings = excluded.headings,
                 caption = excluded.caption,
                 about = excluded.about,
-                kind = CASE WHEN excluded.about IS NULL THEN NULL ELSE documents.kind END,
+                facts = excluded.facts,
+                kind =CASE WHEN excluded.about IS NULL THEN NULL ELSE documents.kind END,
                 kind_by = CASE WHEN excluded.about IS NULL THEN NULL ELSE documents.kind_by END
             """
         guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK else { return }
@@ -1472,6 +1576,7 @@ actor ContentStore {
         SQLite.bind(statement, 6, headings ?? "")
         if let caption { SQLite.bind(statement, 7, caption) } else { sqlite3_bind_null(statement, 7) }
         if let about { SQLite.bind(statement, 8, about) } else { sqlite3_bind_null(statement, 8) }
+        if let facts { SQLite.bind(statement, 9, facts) } else { sqlite3_bind_null(statement, 9) }
         sqlite3_step(statement)
         indexV2(path: path, title: title, headings: headings, text: text)
 

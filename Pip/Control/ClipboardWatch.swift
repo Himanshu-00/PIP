@@ -30,26 +30,32 @@ final class ClipboardWatch: ObservableObject {
     private static let minimumWords = 40
     private static let lifetime: TimeInterval = 20
 
-    private var timer: Timer?
+    private var poll: Task<Void, Never>?
     private var lastCount = NSPasteboard.general.changeCount
     private var expiry: DispatchWorkItem?
 
     private init() {}
 
+    /// A main-actor loop, not a Timer: a Timer's block asking
+    /// `MainActor.assumeIsolated` crashed Pip twice inside Swift's executor
+    /// check (29 Nov, 1 Dec — EXC_BAD_ACCESS in isMainExecutor), and this
+    /// one fired every 0.75 s, so it was always the one caught.
     func start() {
-        guard timer == nil else { return }
+        guard poll == nil else { return }
         lastCount = NSPasteboard.general.changeCount
-        let timer = Timer(timeInterval: 0.75, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.check() }
+        poll = Task { @MainActor [weak self] in
+            // Leeway lets macOS batch the wakeup with others.
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(750), tolerance: .milliseconds(250))
+                guard !Task.isCancelled, let self else { return }
+                self.check()
+            }
         }
-        timer.tolerance = 0.25          // lets macOS batch the wakeup with others
-        RunLoop.main.add(timer, forMode: .common)
-        self.timer = timer
     }
 
     func stop() {
-        timer?.invalidate()
-        timer = nil
+        poll?.cancel()
+        poll = nil
         clear()
     }
 
