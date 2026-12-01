@@ -16,7 +16,7 @@ enum PetTools {
 
     /// Typed, not asked: caught by `QuickCommands` before the model.
     static let quickOnly: Set<String> = [
-        "battery_status", "take_screenshot",
+        "battery_status", "take_screenshot", "coming_up",
     ]
 
     /// Kept in the code, off the model's list: rarely or never used.
@@ -46,6 +46,8 @@ enum PetTools {
               "query": string("Optional: which files to look in, e.g. 'rent receipts' or 'offer letter'"),
               "folder": string("Optional: only look in this folder, e.g. 'Uni' or 'Downloads'")],
              required: ["question"]),
+        tool("coming_up", "List what the user's files say is due soon (visa expiry, rent, assignments).",
+             [:], required: []),
         tool("timer",
              "A countdown timer shown in the notch: start, pause, resume, add time, cancel, or say how long is "
                 + "left on it. Only when the user asks for a timer — \"how long until\" a date is calculate.",

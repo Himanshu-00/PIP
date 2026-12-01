@@ -57,6 +57,7 @@ final class PetAgent: ObservableObject {
     private static let activityWords: [String: String] = [
         "find_files": "Looking through your files…", "open_file": "Opening the file…",
         "collect_files": "Gathering the files…", "ask_files": "Reading your files…", "timer": "Setting the timer…",
+        "coming_up": "Looking at what's due…",
         "copy_file": "Copying…", "rename_file": "Renaming…",
         "reveal_file": "Showing it in Finder…", "web_search": "Searching the web…",
         "read_webpage": "Reading the page…", "search_conversations": "Remembering…",
@@ -1750,7 +1751,7 @@ final class PetAgent: ObservableObject {
         "open_file", "reveal_file", "open_app",
         "battery_status", "now_playing", "look_at_screen", "look_at_photo", "take_screenshot", "create_folder",
         "move_file", "trash_file", "collect_files", "copy_file", "rename_file", "timer", "undo_files",
-        "recent_files", "find_duplicates", "suggest_names", "organize_folder",
+        "recent_files", "find_duplicates", "suggest_names", "organize_folder", "coming_up",
     ]
 
     /// Whether this tool's result is the whole answer to the request. A file
@@ -1854,6 +1855,18 @@ final class PetAgent: ObservableObject {
             foundThisRequest.formUnion(files.map(\.path))
             found = files
             return evidence
+        case "coming_up":
+            // What content.db's `dates` holds (`FileDates`): the next five, dismissed ones left out.
+            let dates = await ContentStore.shared.upcomingDates(until: Date().addingTimeInterval(366 * 86_400))
+                .filter { FileManager.default.fileExists(atPath: $0.path) }
+            guard !dates.isEmpty else { return "Nothing in your files is due in the coming year." }
+            let next = dates.prefix(5)
+            var seen = Set<String>()
+            let files = next.filter { seen.insert($0.path).inserted }.map { URL(fileURLWithPath: $0.path) }
+            files.forEach { foundPaths.insert($0.path) }
+            found = files
+            return next.map { "\($0.label) \(FileDates.when($0.date)) (\($0.date.formatted(date: .abbreviated, time: .omitted)))" }
+                .joined(separator: ". ") + "."
         case "timer":
             let timer = NotchTimer.shared
             let seconds = Self.number(arguments["minutes"]).map { $0 * 60 }

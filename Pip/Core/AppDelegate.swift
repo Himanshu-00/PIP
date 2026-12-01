@@ -22,6 +22,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let downloads = DownloadsWatcher()
     let tidy = FileTidy()
     let screenshotTidy = ScreenshotTidy()
+    let comingUp = ComingUp()
     let shelf = ScreenshotShelf()
     let indexer = ContentIndexer()
     let pet = Pet()
@@ -523,6 +524,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         self?.engine.resume()
                         self?.state.isSuspended = false
                         self?.screenshotTidy.check()
+                        self?.comingUp.refresh()
                     }
                 }
                 .store(in: &cancellables)
@@ -569,6 +571,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             .sink { [weak self] _, _ in Task { @MainActor in self?.refreshUtility() } }
             .store(in: &cancellables)
         DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in self?.screenshotTidy.check() }
+
+        // Dates in your files: a reminder now and then, the nearest on hover.
+        comingUp.canFlash = { [weak self] in self?.state.isSuspended == false }
+        comingUp.flash = { [weak self] text in self?.state.flash(.comingUp(text: text)) }
+        comingUp.$next
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in Task { @MainActor in self?.refreshUtility() } }
+            .store(in: &cancellables)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 12) { [weak self] in self?.comingUp.start() }
 
         // Re-apply whenever the switch is flipped.
         prefs.$watchesDownloads
@@ -692,6 +703,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 action: { NSWorkspace.shared.activateFileViewerSelecting([file]) },
                 secondaryTitle: nil,
                 secondaryAction: nil)
+            return
+        }
+        // Quietest last: something a file says is due within 30 days.
+        if let next = comingUp.next {
+            let due = next.due
+            let file = URL(fileURLWithPath: due.path)
+            state.utility = NotchUtility(
+                id: "coming-up:\(due.path):\(due.date.timeIntervalSince1970)", symbol: "calendar",
+                tint: Color(red: 1.0, green: 0.72, blue: 0.3),
+                title: due.label,
+                subtitle: next.when + " · " + file.lastPathComponent,
+                actionTitle: "Open",
+                action: { NSWorkspace.shared.open(file) },
+                secondaryTitle: "Dismiss",
+                secondaryAction: { [weak self] in self?.comingUp.dismiss(due) })
             return
         }
 

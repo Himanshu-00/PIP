@@ -58,6 +58,9 @@ final class DocumentNotes {
         + "its place or item (\"leaves Perth for Darwin\", \"rent per month\", \"payment due\"), never just "
         + "\"date\" or \"amount\". Leave out what it doesn't hold. Write \"none\" if it holds none "
         + "(code, notes, articles, papers)."
+    /// The dates line, when the text gives dates something is due on (`FileDates`).
+    private static let datesAsk = "Dates: for each numbered date, what is due or happens then, in at most five words "
+        + "(\"Visa expires\", \"Rent due\", \"Assignment 2 due\"), in order, separated by \"; \"."
     /// For a file described before facts were kept: the facts line alone.
     private static let factsQuestion = "Reply with one line.\n" + factsAsk + "\nNo names of people."
     /// How much of a document the brain reads to describe it: facts sit
@@ -138,7 +141,7 @@ final class DocumentNotes {
                 guard !Task.isCancelled, let self, !self.pipInUse() else { break }
                 guard let described = await Self.describe(document), !Task.isCancelled else { break }
                 if await self.save(document, about: described.about, kind: described.kind,
-                                   facts: described.facts) { each(document.path) }
+                                   facts: described.facts, dates: described.dates) { each(document.path) }
             }
         }
     }
@@ -156,17 +159,26 @@ final class DocumentNotes {
         var wrote = 0
         for document in batch {
             guard !Task.isCancelled, let described = await Self.describe(document) else { break }
-            if await save(document, about: described.about, kind: described.kind, facts: described.facts) { wrote += 1 }
+            if await save(document, about: described.about, kind: described.kind, facts: described.facts,
+                          dates: described.dates) { wrote += 1 }
         }
         return wrote
     }
 
     /// Saves a description, into the searchable text and meaning too. True if written.
-    private func save(_ document: ContentStore.Undescribed, about: String, kind: String?, facts: String?) async -> Bool {
+    private func save(_ document: ContentStore.Undescribed, about: String, kind: String?, facts: String?,
+                      dates: [FileDates.Named] = []) async -> Bool {
         surfaced.removeAll { $0 == document.path }
         guard let saved = await ContentStore.shared.setAbout(path: document.path, modified: document.modified,
                                                              about: about, kind: kind, facts: facts) else { return false }
         FileNoteCache.shared.forget(document.path)
+        await ContentStore.shared.setDates(path: document.path, dates)
+        if !dates.isEmpty {
+            // How far off, not what: the names are the user's.
+            let days = dates.map { "\(FileDates.daysLeft(until: $0.date))" }.joined(separator: ", ")
+            ActivityLog.write(.search, "dates: \((document.path as NSString).lastPathComponent) — \(dates.count) coming up (in \(days) days)")
+            NotificationCenter.default.post(name: FileDates.changed, object: nil)
+        }
         guard !about.isEmpty else { return false }
         await SemanticIndex.shared.add(path: document.path, modified: document.modified,
                                        title: saved.title, text: saved.text, replace: true)
@@ -222,7 +234,8 @@ final class DocumentNotes {
                 guard let described = await Self.describe(document) else { break }
                 // Cancelled mid-line: the half-written one isn't kept.
                 guard !Task.isCancelled else { break }
-                if await save(document, about: described.about, kind: described.kind, facts: described.facts) {
+                if await save(document, about: described.about, kind: described.kind, facts: described.facts,
+                              dates: described.dates) {
                     wrote += 1
                     seconds.append(Date().timeIntervalSince(started))
                 }
@@ -287,7 +300,8 @@ final class DocumentNotes {
 
     /// One line about the document and its kind; ("", nil) when there's
     /// nothing to say (so it isn't tried again); nil if the brain failed.
-    static func describe(_ document: ContentStore.Undescribed) async -> (about: String, kind: String?, facts: String?)? {
+    static func describe(_ document: ContentStore.Undescribed) async
+        -> (about: String, kind: String?, facts: String?, dates: [FileDates.Named])? {
         let url = URL(fileURLWithPath: document.path)
         let folder = url.deletingLastPathComponent()
         let home = NSHomeDirectory()
@@ -298,15 +312,25 @@ final class DocumentNotes {
             .replacingOccurrences(of: #"[ \t]+"#, with: " ", options: .regularExpression)
             .replacingOccurrences(of: #"\n\s*\n+"#, with: "\n", options: .regularExpression)
             .prefix(readLength)
-        guard opening.count >= 20 || document.title != nil else { return ("", nil, "") }
+        guard opening.count >= 20 || document.title != nil else { return ("", nil, "", []) }
         var lines = ["File: \(url.lastPathComponent)",
                      "Folder: " + folder.path.replacingOccurrences(of: home, with: "~")]
         if !neighbours.isEmpty { lines.append("Next to it: \(neighbours)") }
         if let from = DirectScan.whereFrom(url), let host = URL(string: from)?.host { lines.append("Downloaded from: \(host)") }
         if let title = document.title, !title.isEmpty { lines.append("Title: \(title)") }
         lines.append("It starts: \(opening)")
+        // Dates it says something is due on: named in this same reply.
+        let found = FileDates.find(in: document.text)
+        var ask = question
+        if !found.isEmpty {
+            lines.append("Dates in it:")
+            for (index, date) in found.enumerated() {
+                lines.append("\(index + 1). \(date.date.formatted(date: .long, time: .omitted)) — …\(date.context)…")
+            }
+            ask = ask.replacingOccurrences(of: "Reply with three lines.", with: "Reply with four lines.") + "\n" + datesAsk
+        }
         let messages: [[String: Any]] = [["role": "system", "content": system],
-                                         ["role": "user", "content": lines.joined(separator: "\n") + "\n\n" + question]]
+                                         ["role": "user", "content": lines.joined(separator: "\n") + "\n\n" + ask]]
         guard let reply = try? await LocalBrain.shared.chat(messages: messages, tools: [], aside: true) else { return nil }
         let replyLines = OllamaClient.stripThinking(reply.content).split(separator: "\n").map(String.init)
         let clean = { (line: String) in line.trimmingCharacters(in: CharacterSet(charactersIn: " .\"'*")) }
@@ -317,11 +341,22 @@ final class DocumentNotes {
         // Two lines as asked; an older-style single line still works.
         let about = String((value("about") ?? replyLines.first {
             let line = $0.lowercased()
-            return !line.hasPrefix("kind") && !line.hasPrefix("facts")
+            return !line.hasPrefix("kind") && !line.hasPrefix("facts") && !line.hasPrefix("dates")
         }.map(clean) ?? "").prefix(120))
         let kind = value("kind").flatMap(Kinds.normalise) ?? Kinds.fromLine(about)
+        // A name per date, in order; the deadline word and kind when it gave none.
+        let labels = (value("dates") ?? "").components(separatedBy: ";")
+        let named = found.indices.filter { $0 < labels.count && FileDates.cleanLabel(labels[$0]) != nil }.count
+        if !found.isEmpty {
+            ActivityLog.write(.search, "dates: \(found.count) found in \(url.lastPathComponent), \(named) named by Pip")
+        }
+        let dates = found.enumerated().map { index, date in
+            FileDates.Named(date: date.date,
+                            label: FileDates.cleanLabel(index < labels.count ? labels[index] : nil)
+                                ?? FileDates.fallbackLabel(word: date.word, kind: kind))
+        }
         // No facts line: not read for them (nil), so the idle pass asks again.
-        return (about, kind, cleanFacts(value("facts")))
+        return (about, kind, cleanFacts(value("facts")), dates)
     }
 
     /// The facts alone, for a document described before they were kept.
