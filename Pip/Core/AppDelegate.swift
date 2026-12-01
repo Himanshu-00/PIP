@@ -22,6 +22,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let downloads = DownloadsWatcher()
     let tidy = FileTidy()
     let screenshotTidy = ScreenshotTidy()
+    let comingUp = ComingUp()
+    let rules = FileRules()
     let shelf = ScreenshotShelf()
     let indexer = ContentIndexer()
     let pet = Pet()
@@ -523,6 +525,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         self?.engine.resume()
                         self?.state.isSuspended = false
                         self?.screenshotTidy.check()
+                        self?.comingUp.refresh()
                     }
                 }
                 .store(in: &cancellables)
@@ -545,6 +548,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // Work out a name and a folder for it; the row updates when ready.
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                // A standing rule first (`FileRules`): it moves the file, and that's the row.
+                if await self.rules.apply(to: url) {
+                    self.downloads.clearLatest()
+                    self.refreshUtility()
+                    // The Undo row is for a moment, not forever.
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 60) { [weak self] in
+                        guard let self, self.rules.done?.original == url else { return }
+                        self.rules.dismiss()
+                        self.refreshUtility()
+                    }
+                    return
+                }
                 self.tidy.suggestsFolders = self.prefs.suggestsDownloadFolders
                 await self.tidy.prepare(for: url)
                 self.refreshUtility()
@@ -569,6 +584,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             .sink { [weak self] _, _ in Task { @MainActor in self?.refreshUtility() } }
             .store(in: &cancellables)
         DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in self?.screenshotTidy.check() }
+
+        // Dates in your files: a reminder now and then, the nearest on hover.
+        comingUp.canFlash = { [weak self] in self?.state.isSuspended == false }
+        comingUp.flash = { [weak self] text in self?.state.flash(.comingUp(text: text)) }
+        comingUp.$next
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in Task { @MainActor in self?.refreshUtility() } }
+            .store(in: &cancellables)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 12) { [weak self] in self?.comingUp.start() }
 
         // Re-apply whenever the switch is flipped.
         prefs.$watchesDownloads
@@ -647,6 +671,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 })
             return
         }
+        if prefs.watchesDownloads, let moved = rules.done {
+            state.utility = NotchUtility(
+                id: "rule-moved:" + moved.now.path,
+                symbol: "checkmark.circle.fill",
+                tint: Self.downloadTint,
+                title: "Moved to " + FileRules.shortName(moved.now.deletingLastPathComponent().path) + " · rule",
+                subtitle: moved.now.lastPathComponent,
+                actionTitle: "Reveal",
+                action: { NSWorkspace.shared.activateFileViewerSelecting([moved.now]) },
+                secondaryTitle: "Undo",
+                secondaryAction: { [weak self] in
+                    self?.rules.undo()
+                    self?.refreshUtility()
+                })
+            return
+        }
         if prefs.watchesDownloads, let file = downloads.latest,
            let offer = tidy.suggestion, offer.file == file {
             state.utility = tidyUtility(offer)
@@ -692,6 +732,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 action: { NSWorkspace.shared.activateFileViewerSelecting([file]) },
                 secondaryTitle: nil,
                 secondaryAction: nil)
+            return
+        }
+        // Quietest last: something a file says is due within 30 days.
+        if let next = comingUp.next {
+            let due = next.due
+            let file = URL(fileURLWithPath: due.path)
+            state.utility = NotchUtility(
+                id: "coming-up:\(due.path):\(due.date.timeIntervalSince1970)", symbol: "calendar",
+                tint: Color(red: 1.0, green: 0.72, blue: 0.3),
+                title: due.label,
+                subtitle: next.when + " · " + file.lastPathComponent,
+                actionTitle: "Open",
+                action: { NSWorkspace.shared.open(file) },
+                secondaryTitle: "Dismiss",
+                secondaryAction: { [weak self] in self?.comingUp.dismiss(due) })
             return
         }
 

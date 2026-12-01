@@ -77,6 +77,19 @@ enum QuickCommands {
                            arguments: ["query": "screenshot", "from": from, "folder": folder, "mode": "move"])
         }
 
+        // --- Standing rules for downloads (`FileRules`) ---
+        if matches(text, #"^(?:what|which) (?:rules|download rules) (?:do i have|have i (?:got|set|made))$"#)
+            || matches(text, #"^(?:list|show)(?: me)? (?:my |the )?(?:download )?rules$"#) {
+            return Command(tool: "add_rule", arguments: ["action": "list"])
+        }
+
+        // --- Dates in the user's files (`ComingUp`) ---
+        if matches(text, #"^(?:what(?:'s| is|s)|is (?:there )?anything|anything|have i got anything|do i have anything) "#
+                   + #"(?:coming up|due(?: soon)?|upcoming)(?: soon)?(?: in my files)?$"#)
+            || matches(text, #"^(?:any |my )?(?:upcoming )?(?:deadlines|due dates)(?: coming up)?$"#) {
+            return Command(tool: "coming_up", arguments: [:])
+        }
+
         // More than one step is a job for the model.
         if text.contains(" and ") || text.contains(" then ") || text.contains(",") { return nil }
 

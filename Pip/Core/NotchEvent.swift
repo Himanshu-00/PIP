@@ -11,6 +11,8 @@ enum NotchEvent: Equatable {
     case failed(what: String)
     /// A reminder the pet was asked to set.
     case reminder(text: String)
+    /// Something a file says is due soon: "Visa expires in 7 days" (`ComingUp`).
+    case comingUp(text: String)
     /// Pip finished something while his window was closed: the start of his answer.
     case pipReplied(text: String)
     /// A long piece of text was copied: hover the notch and Pip summarises it.
@@ -27,6 +29,7 @@ enum NotchEvent: Equatable {
         case .copied:                       return "doc.on.clipboard.fill"
         case .failed:                       return "exclamationmark.triangle.fill"
         case .reminder:                     return "bell.fill"
+        case .comingUp:                     return "calendar"
         case .pipReplied:                   return "sparkles"
         case .copiedLong(_, let phone):     return phone ? "iphone" : "doc.text"
         // Click to ask's "on" light: a small dot in Pip's green, as macOS
@@ -60,7 +63,7 @@ enum NotchEvent: Equatable {
         case .downloaded:               return Color(red: 0.36, green: 0.68, blue: 1.0)
         case .copied:                   return Color(red: 0.36, green: 0.68, blue: 1.0)
         case .failed:                   return Color(red: 1.0, green: 0.37, blue: 0.34)
-        case .reminder:                 return Color(red: 1.0, green: 0.72, blue: 0.3)
+        case .reminder, .comingUp:      return Color(red: 1.0, green: 0.72, blue: 0.3)
         case .pipReplied:               return Color(red: 0.66, green: 0.88, blue: 0.54)
         case .copiedLong:               return Color(red: 0.36, green: 0.68, blue: 1.0)
         case .hint:                     return Color(red: 0.66, green: 0.88, blue: 0.54)
@@ -77,7 +80,7 @@ enum NotchEvent: Equatable {
             return "Copied to clipboard"
         case .failed(let what):
             return what
-        case .reminder(let text):
+        case .reminder(let text), .comingUp(let text):
             return text
         case .pipReplied(let text):
             return text
@@ -99,7 +102,7 @@ enum NotchEvent: Equatable {
         case .fullyCharged:                        return "100%"
         case .copied(let summary):                 return summary
         case .copiedLong(let words, _):            return "\(words) words"
-        case .downloaded, .failed, .reminder, .pipReplied, .hint:  return nil
+        case .downloaded, .failed, .reminder, .comingUp, .pipReplied, .hint:  return nil
         }
     }
 
@@ -110,7 +113,7 @@ enum NotchEvent: Equatable {
         case .downloaded:   return 3.5
         case .copied:       return 2.6
         case .failed:       return 4.0
-        case .reminder:     return 8.0
+        case .reminder, .comingUp: return 8.0
         case .pipReplied:   return 6.0
         case .copiedLong:   return 7.0
         // As long as click to ask stays armed; disarming clears it sooner.

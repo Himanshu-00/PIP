@@ -16,7 +16,7 @@ enum PetTools {
 
     /// Typed, not asked: caught by `QuickCommands` before the model.
     static let quickOnly: Set<String> = [
-        "battery_status", "take_screenshot",
+        "battery_status", "take_screenshot", "coming_up",
     ]
 
     /// Kept in the code, off the model's list: rarely or never used.
@@ -46,6 +46,21 @@ enum PetTools {
               "query": string("Optional: which files to look in, e.g. 'rent receipts' or 'offer letter'"),
               "folder": string("Optional: only look in this folder, e.g. 'Uni' or 'Downloads'")],
              required: ["question"]),
+        // Standing rules for new downloads (`FileRules`); one tool for add, list and remove.
+        tool("add_rule",
+             "Standing rules for new downloads: add one when the user says always / from now on / every time "
+             + "(e.g. 'always move invoices from Downloads to Finance/Invoices'), list them, or remove one "
+             + "('stop moving invoices'). Give at least one of kind, name_contains, extension, site.",
+             ["action": choice(["add", "list", "remove"], "What to do"),
+              "kind": string("For add: what kind of file, singular, e.g. invoice, payslip, research paper"),
+              "name_contains": string("For add: words in the file name"),
+              "extension": string("For add: the file type, e.g. pdf"),
+              "site": string("For add: the site it was downloaded from, e.g. moodle.edu"),
+              "folder": string("For add: where they go, e.g. Finance/Invoices"),
+              "which": string("For remove: words naming the rule, e.g. invoices")],
+             required: ["action"]),
+        tool("coming_up", "List what the user's files say is due soon (visa expiry, rent, assignments).",
+             [:], required: []),
         tool("timer",
              "A countdown timer shown in the notch: start, pause, resume, add time, cancel, or say how long is "
                 + "left on it. Only when the user asks for a timer — \"how long until\" a date is calculate.",

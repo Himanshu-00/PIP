@@ -264,6 +264,18 @@ actor ContentStore {
             SQLite.Migration(version: 12, name: "PDFs read again with rows") {
                 SQLite.exec($0, "UPDATE documents SET headings = NULL, facts = NULL WHERE lower(path) LIKE '%.pdf'")
             },
+            // Dates a file says something is due on (`FileDates`), named by
+            // Pip ("Visa expires"), for the notch's "coming up" (`ComingUp`).
+            // `shown`: the last reminder given — 30, 7 or 1 days before (0 = none).
+            SQLite.Migration(version: 13, name: "dates") {
+                SQLite.exec($0, """
+                    CREATE TABLE IF NOT EXISTS dates (
+                        path TEXT NOT NULL, date REAL NOT NULL, label TEXT NOT NULL, found_at REAL NOT NULL,
+                        dismissed INTEGER NOT NULL DEFAULT 0, shown INTEGER NOT NULL DEFAULT 0,
+                        PRIMARY KEY (path, date))
+                    """)
+                    && SQLite.exec($0, "CREATE INDEX IF NOT EXISTS dates_date ON dates(date)")
+            },
         ]
     }
 
@@ -637,6 +649,7 @@ actor ContentStore {
         // OR REPLACE: a row the indexer already made for the new path gives way.
         for sql in ["UPDATE OR REPLACE documents SET path = ? WHERE path = ?",
                     "UPDATE OR REPLACE unreadable SET path = ? WHERE path = ?",
+                    "UPDATE OR REPLACE dates SET path = ? WHERE path = ?",
                     "UPDATE OR REPLACE files SET path = ?, name = ? WHERE path = ?"] {
             var statement: OpaquePointer?
             defer { sqlite3_finalize(statement) }
@@ -1554,6 +1567,8 @@ actor ContentStore {
         let current = aboutIfCurrent(path: path, stamp: modified?.timeIntervalSince1970 ?? 0)
         let about = current?.about
         let facts = current?.facts
+        // Changed since it was described: its dates are found again with the new description.
+        if current == nil { dropDates(path: path) }
         var text = text
         if let caption, !caption.isEmpty, !text.hasPrefix("Photo: ") { text = Self.captionLine(caption) + text }
         if let about, !about.isEmpty, !text.hasPrefix("About: ") { text = Self.aboutLine(about, facts: facts) + text }
@@ -1621,12 +1636,95 @@ actor ContentStore {
         SQLite.bind(statement, 1, path)
         sqlite3_step(statement)
         deleteV2(path: path)
+        dropDates(path: path)
         if v2Ready { SQLite.exec(database, "DELETE FROM files WHERE path = '\(path.replacingOccurrences(of: "'", with: "''"))'") }
         // The vectors describe the same file, so they go with it.
         Task {
             await SemanticIndex.shared.forget(path: path)
             await PhotoVectors.shared.forget(path: path)
         }
+    }
+
+    // MARK: - Dates (`FileDates`, `ComingUp`)
+
+    /// One date a file says something is due on.
+    struct DueDate: Sendable, Equatable {
+        var path: String
+        var date: Date
+        var label: String
+        /// The last reminder given: 30, 7 or 1 days before (0 = none yet).
+        var shown: Int
+    }
+
+    /// A file's dates, replacing any it had. Dismissed ones stay dismissed.
+    func setDates(path: String, _ dates: [FileDates.Named]) {
+        open()
+        guard ready, let database else { return }
+        var dismissed = Set<Double>()
+        var read: OpaquePointer?
+        if sqlite3_prepare_v2(database, "SELECT date FROM dates WHERE path = ? AND dismissed = 1", -1, &read, nil) == SQLITE_OK {
+            SQLite.bind(read, 1, path)
+            while sqlite3_step(read) == SQLITE_ROW { dismissed.insert(sqlite3_column_double(read, 0)) }
+        }
+        sqlite3_finalize(read)
+        dropDates(path: path)
+        var write: OpaquePointer?
+        defer { sqlite3_finalize(write) }
+        guard sqlite3_prepare_v2(database, "INSERT OR REPLACE INTO dates (path, date, label, found_at, dismissed) VALUES (?, ?, ?, ?, ?)",
+                                 -1, &write, nil) == SQLITE_OK else { return }
+        for date in dates {
+            let stamp = date.date.timeIntervalSince1970
+            sqlite3_reset(write)
+            SQLite.bind(write, 1, path)
+            sqlite3_bind_double(write, 2, stamp)
+            SQLite.bind(write, 3, date.label)
+            sqlite3_bind_double(write, 4, Date.now.timeIntervalSince1970)
+            sqlite3_bind_int(write, 5, dismissed.contains(stamp) ? 1 : 0)
+            sqlite3_step(write)
+        }
+    }
+
+    /// A file's dates go: it changed, or it's gone.
+    private func dropDates(path: String) {
+        guard let database else { return }
+        var statement: OpaquePointer?
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_prepare_v2(database, "DELETE FROM dates WHERE path = ?", -1, &statement, nil) == SQLITE_OK else { return }
+        SQLite.bind(statement, 1, path)
+        sqlite3_step(statement)
+    }
+
+    /// Dates not dismissed from the start of today until `until`, nearest first.
+    func upcomingDates(until: Date) -> [DueDate] {
+        open()
+        guard ready, let database else { return [] }
+        var out: [DueDate] = []
+        var statement: OpaquePointer?
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_prepare_v2(database, "SELECT path, date, label, shown FROM dates WHERE dismissed = 0 AND date >= ? "
+                                 + "AND date < ? ORDER BY date", -1, &statement, nil) == SQLITE_OK else { return [] }
+        sqlite3_bind_double(statement, 1, Calendar.current.startOfDay(for: Date()).timeIntervalSince1970)
+        sqlite3_bind_double(statement, 2, until.timeIntervalSince1970)
+        while sqlite3_step(statement) == SQLITE_ROW {
+            guard let path = SQLite.string(statement, 0), let label = SQLite.string(statement, 2) else { continue }
+            out.append(DueDate(path: path, date: Date(timeIntervalSince1970: sqlite3_column_double(statement, 1)),
+                               label: label, shown: Int(sqlite3_column_int(statement, 3))))
+        }
+        return out
+    }
+
+    /// Never shown again (`dismiss`), or the reminder given (`shown`).
+    func markDate(path: String, date: Date, dismiss: Bool = false, shown: Int? = nil) {
+        open()
+        guard ready, let database else { return }
+        var statement: OpaquePointer?
+        defer { sqlite3_finalize(statement) }
+        let set = dismiss ? "dismissed = 1" : "shown = \(shown ?? 0)"
+        guard sqlite3_prepare_v2(database, "UPDATE dates SET \(set) WHERE path = ? AND date = ?", -1, &statement, nil) == SQLITE_OK
+        else { return }
+        SQLite.bind(statement, 1, path)
+        sqlite3_bind_double(statement, 2, date.timeIntervalSince1970)
+        sqlite3_step(statement)
     }
 
     // MARK: - Housekeeping
