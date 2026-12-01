@@ -1,4 +1,5 @@
 import AppKit
+import PDFKit
 import SwiftUI
 import Combine
 
@@ -170,6 +171,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 ActivityLog.write(.search, "group search done")
             }
         }
+        // `--args -readFacts "/path/a.pdf || /path/b.pdf"`: reads those files'
+        // facts now (not waiting for idle), so an answer check can use them.
+        if let list = UserDefaults.standard.string(forKey: "readFacts"), !list.isEmpty {
+            Task { @MainActor in
+                let paths = list.components(separatedBy: "||").map { $0.trimmingCharacters(in: .whitespaces) }
+                // Read again first where the text is due (`headings` NULL), so
+                // the facts come from the current reading.
+                let reader = TextExtractor()
+                for path in paths {
+                    let url = URL(fileURLWithPath: path)
+                    let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+                    let candidate = Candidate(url: url, displayName: url.lastPathComponent, modified: modified,
+                                              lastOpened: nil, useCount: 0, whereFrom: nil)
+                    _ = await reader.texts(for: [candidate])
+                }
+                let batch = await ContentStore.shared.factsToRead(first: paths, limit: paths.count)
+                    .filter { paths.contains($0.path) }
+                for document in batch {
+                    guard let facts = await DocumentNotes.facts(of: document) else { break }
+                    if let saved = await ContentStore.shared.setFacts(path: document.path, modified: document.modified,
+                                                                       facts: facts), !facts.isEmpty {
+                        await SemanticIndex.shared.add(path: document.path, modified: document.modified,
+                                                       title: saved.title, text: saved.text, replace: true)
+                    }
+                    ActivityLog.write(.search, "facts for \((document.path as NSString).lastPathComponent): "
+                                      + "\(facts.isEmpty ? 0 : facts.components(separatedBy: "; ").count)")
+                }
+                ActivityLog.write(.search, "read facts done (\(batch.count) of \(paths.count))")
+            }
+        }
         // `--args -describeSample 40`: describes that many documents now (not waiting for idle),
         // a mix from every folder, and logs each line — to judge the descriptions.
         let sample = UserDefaults.standard.integer(forKey: "describeSample")
@@ -191,7 +222,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     guard let described = await DocumentNotes.describe(document) else { break }
                     let about = described.about + " [\(described.kind ?? "-")]"
                     if let saved = await ContentStore.shared.setAbout(path: document.path, modified: document.modified,
-                                                                      about: described.about, kind: described.kind),
+                                                                      about: described.about, kind: described.kind,
+                                                                      facts: described.facts),
                        !described.about.isEmpty {
                         await SemanticIndex.shared.add(path: document.path, modified: document.modified,
                                                        title: saved.title, text: saved.text, replace: true)
@@ -282,6 +314,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 ActivityLog.write(.search, "file kinds done: \(filed.count)")
             }
         }
+        // `-lookTest "/path.pdf || question ## /other.pdf || question"`: each
+        // file's first page rendered and looked at by Pip's eyes, to compare
+        // with reading its text.
+        if let tests = UserDefaults.standard.string(forKey: "lookTest") {
+            Task.detached(priority: .userInitiated) {
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                for test in tests.components(separatedBy: " ## ") {
+                    let parts = test.components(separatedBy: " || ")
+                    guard parts.count == 2, let document = PDFDocument(url: URL(fileURLWithPath: parts[0])),
+                          let page = document.page(at: 0) else { continue }
+                    let box = page.bounds(for: .mediaBox)
+                    let scale = 1_600 / max(box.width, box.height)
+                    let picture = page.thumbnail(of: CGSize(width: box.width * scale, height: box.height * scale), for: .mediaBox)
+                    var rect = CGRect(origin: .zero, size: picture.size)
+                    guard let image = picture.cgImage(forProposedRect: &rect, context: nil, hints: nil) else { continue }
+                    let started = Date()
+                    let answer = (try? await LocalBrain.shared.look(
+                        at: image, question: parts[1], maxTokens: 1_600,
+                        system: "You are looking at a page of the user's document. Read it as laid out: a date "
+                            + "under a time belongs to that time, and each column has its own heading. Quote dates "
+                            + "and amounts exactly.")) ?? "(failed)"
+                    ActivityLog.write(.vision, String(format: "look test (%.0fs) %@ — %@ → %@", Date().timeIntervalSince(started),
+                                                      URL(fileURLWithPath: parts[0]).lastPathComponent, parts[1],
+                                                      answer.replacingOccurrences(of: "\n", with: " ⏎ ")))
+                }
+                ActivityLog.write(.vision, "look tests done")
+            }
+        }
+        // `-askChecks YES`: only the answer checks, with focused answers.
+        if UserDefaults.standard.bool(forKey: "askChecks") {
+            Task {
+                try? await Task.sleep(nanoseconds: 20_000_000_000)
+                await SearchChecks.runAsks()
+                ActivityLog.write(.search, "ask checks done")
+            }
+        }
         // `-searchChecks all`: the replay of past opens and the photo checks too.
         if let checks = UserDefaults.standard.string(forKey: "searchChecks") {
             Task {
@@ -304,6 +372,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let question = UserDefaults.standard.string(forKey: "askPip") {
             Task { @MainActor in
                 try? await Task.sleep(nanoseconds: 3_000_000_000)
+                // `-freshChat YES`: no earlier turns in view (saved ones kept).
+                if UserDefaults.standard.bool(forKey: "freshChat") { self.agent.startCleanForTest() }
                 // `-readAhead YES`: as if ⌥V was pressed first and the question came 30 s later.
                 if UserDefaults.standard.bool(forKey: "readAhead") {
                     self.agent.prewarm(force: true)

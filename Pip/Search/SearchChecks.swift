@@ -51,14 +51,60 @@ enum SearchChecks {
     /// Just the hand set (`--args -searchChecks YES`), one log line per check.
     static func runHandSet() async {
         await handSet()
+        await askSet()
         await SearchLog.shared.discardPending()
     }
 
     static func run() async {
         await handSet()
+        await askSet()
         await replay()
         await photoEngineAlone()
         await SearchLog.shared.discardPending()
+    }
+
+    private struct AskCheck: Decodable {
+        let question: String
+        /// Any one of these must be in what the brain is given to answer from.
+        let expect: [String]
+        /// Every one of these must be in the answer itself (`focused`).
+        let answer: [String]?
+        let note: String?
+    }
+
+    /// Only the answer checks (`-askChecks YES`): minutes, not the whole set.
+    static func runAsks() async { await askSet() }
+
+    /// What Pip answers from (`FileFinder.evidence`, as `ask_files` calls
+    /// it), for questions from `Docs/tasks/ask-eval.json`: the excerpts must
+    /// hold the answer. Search ranking can be right and the answer still
+    /// missing (the ticket ranked first; its return leg wasn't in the
+    /// excerpts) — this catches that. The brain itself isn't run.
+    private static func askSet() async {
+        let url = file.deletingLastPathComponent().appendingPathComponent("ask-eval.json")
+        guard let data = try? Data(contentsOf: url),
+              let checks = try? JSONDecoder().decode([AskCheck].self, from: data) else { return }
+        var passed = 0, answered = 0, correct = 0
+        for check in checks {
+            let (files, text) = await FileFinder.evidence(question: check.question, query: nil)
+            // Every part: a sum needs each payment ("1,200" and "3,450"), not one.
+            let found = check.expect.allSatisfy { text.localizedCaseInsensitiveContains($0) }
+            if found { passed += 1 }
+            ActivityLog.write(.search, "ask check \"\(check.question)\" → \(found ? "has the answer" : "MISSING the answer")"
+                              + String(format: " (%ld characters)", text.count)
+                              + " — files: " + files.prefix(6).map(\.lastPathComponent).joined(separator: ", "))
+            // The answer itself, from the same excerpts with nothing else in
+            // view (`FileFinder.focusedAnswer`): right only if it says it.
+            if let wanted = check.answer {
+                answered += 1
+                let reply = await FileFinder.focusedAnswer(question: check.question, evidence: text) ?? ""
+                let right = wanted.allSatisfy { reply.localizedCaseInsensitiveContains($0) }
+                if right { correct += 1 }
+                ActivityLog.write(.search, "ask answer \"\(check.question)\" → \(right ? "RIGHT" : "WRONG"): "
+                                  + reply.replacingOccurrences(of: "\n", with: " ⏎ ").prefix(600))
+            }
+        }
+        ActivityLog.write(.search, "asks: \(passed)/\(checks.count) have the answer, \(correct)/\(answered) answered right")
     }
 
     /// One line of numbers: top-1, top-3, MRR over ranks (nil = missing).

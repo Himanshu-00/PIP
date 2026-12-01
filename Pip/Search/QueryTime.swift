@@ -96,6 +96,32 @@ enum QueryTime {
         if joined.contains(" yesterday "), let start = calendar.date(byAdding: .day, value: -1, to: today) {
             return make(start, today.addingTimeInterval(-1), "yesterday")
         }
+        // Two periods named together cover both: "this and last year", "this
+        // year + last", "last year and this". Taking the first alone, "fees
+        // this and last year" searched only 2025 and missed 2026's statements.
+        for (phrase, component) in [("week", Calendar.Component.weekOfYear), ("month", .month), ("year", .year)] {
+            let both = joined.contains(" this and last \(phrase) ") || joined.contains(" last and this \(phrase) ")
+                || (joined.contains(" this \(phrase) ") && (joined.contains(" last ") || joined.contains(" previous ")))
+                || (joined.contains(" last \(phrase) ") && joined.contains(" and this "))
+            if both, let earlier = calendar.date(byAdding: component, value: -1, to: now),
+               let previous = interval(component, containing: earlier) {
+                return make(previous.start, now, "this and last \(phrase)")
+            }
+        }
+        // Two years or more ("2025 and 2026", "from 2023 to 2025"): all of them.
+        let currentYearNow = calendar.component(.year, from: now)
+        let namedYears = words.compactMap { Int($0) }.filter { (1990...currentYearNow).contains($0) }
+        if Set(namedYears).count >= 2, let low = namedYears.min(), let high = namedYears.max(),
+           !words.contains(where: { monthNames[$0] != nil }) {
+            var parts = DateComponents()
+            parts.year = low; parts.month = 1; parts.day = 1
+            var last = DateComponents()
+            last.year = high; last.month = 1; last.day = 1
+            if let first = calendar.date(from: parts), let lastYear = calendar.date(from: last),
+               let span = interval(.year, containing: lastYear) {
+                return make(first, min(span.end.addingTimeInterval(-1), now), "\(low)–\(high)")
+            }
+        }
         for (phrase, component) in [("week", Calendar.Component.weekOfYear), ("month", .month), ("year", .year)] {
             if joined.contains(" this \(phrase) "), let current = interval(component, containing: now) {
                 return make(current.start, now, "this \(phrase)")

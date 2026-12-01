@@ -266,12 +266,13 @@ actor LocalBrain {
     /// `onPartial` receives the reply as it's written, so the bubble (and
     /// the voice) can start before the answer is finished. It stops being
     /// called if the reply turns out to be a tool call, which isn't for show.
-    func chat(messages: [[String: Any]], tools: [[String: Any]],
+    func chat(messages: [[String: Any]], tools: [[String: Any]], aside: Bool = false, think: Bool = false,
               onPartial: (@Sendable (String) -> Void)? = nil) throws -> OllamaClient.Reply {
         unloadTask?.cancel()
         defer { scheduleUnload() }
         try MLXGate.locked { try load() }
         guard let model, let tokenizer else { throw Failure(message: "My brain didn't load.") }
+        if aside { return answerAside(messages: messages, model: model, tokenizer: tokenizer) }
         let started = Date()
 
         let headerText = QwenChat.header(messages: messages, tools: tools)
@@ -284,11 +285,14 @@ actor LocalBrain {
         let cueText = "<|im_start|>assistant\n"
         let bodyText = conversation.hasSuffix(cueText) ? String(conversation.dropLast(cueText.count)) : conversation
         var cue = conversation.hasSuffix(cueText) ? cueText : ""
-        // The switch for answering directly, without a thinking phase.
-        if spec.hybridThinking { cue += "<think>\n\n</think>\n\n" }
+        // The switch for answering directly, without a thinking phase —
+        // unless asked to think first (`think`, a capped pass: `thought`).
+        let thinking = think && spec.hybridThinking && !cue.isEmpty
+            && tokenizer.encode("</think>").count == 1
+        if spec.hybridThinking { cue += thinking ? "<think>\n" : "<think>\n\n</think>\n\n" }
 
         let bodyTokens = tokenizer.encode(bodyText)
-        let cueTokens = tokenizer.encode(cue)
+        var cueTokens = tokenizer.encode(cue)
 
         // Reuse what was already read last time if this conversation simply
         // continues it — usually all but the newest message or tool result.
@@ -305,6 +309,9 @@ actor LocalBrain {
         session = (headerText, bodyTokens, cache.map { $0.copy() })
         let read = Date()
 
+        if thinking {
+            cueTokens = thought(model: model, tokenizer: tokenizer, cache: cache, cue: cueTokens)
+        }
         let output = generate(model: model, cache: cache, input: cueTokens,
                               stop: [tokenizer.endOfTurn, tokenizer.endOfText]) { tokens in
             guard let onPartial else { return true }
@@ -320,6 +327,52 @@ actor LocalBrain {
               newTokens.count, bodyTokens.count - newTokens.count, read.timeIntervalSince(started),
               output.count, writeSeconds, writeSeconds > 0 ? Double(output.count) / writeSeconds : 0))
 
+        let parsed = QwenChat.parse(tokenizer.decode(output))
+        return OllamaClient.Reply(content: parsed.content, toolCalls: parsed.calls, raw: parsed.raw)
+    }
+
+    /// Thinks before answering, at most `thinkingBudget` tokens, into
+    /// `cache`; returns what to feed next to start the answer ("</think>").
+    /// Answering from file excerpts without it, the brain added up an
+    /// invoice's running total as a payment and skipped the statement's
+    /// smaller payment line.
+    private func thought(model: any ChatLanguageModel, tokenizer: QwenTokenizer, cache: [KVCache], cue: [Int]) -> [Int] {
+        let started = Date()
+        let close = tokenizer.encode("</think>")
+        let first = MLXGate.locked { sample(model(MLXArray(cue).reshaped(1, cue.count), cache: cache)[0, -1]) }
+        let thoughts = writeOn(from: first, model: model, cache: cache,
+                               stop: Set(close + [tokenizer.endOfTurn, tokenizer.endOfText]),
+                               limit: Self.thinkingBudget) { _ in true }
+        ActivityLog.write(.brain, String(format: "thought %ld tokens in %.1fs%@", thoughts.count,
+                                         Date().timeIntervalSince(started),
+                                         thoughts.count >= Self.thinkingBudget ? " (cut at the limit)" : ""))
+        return tokenizer.encode((thoughts.count >= Self.thinkingBudget ? "\n" : "") + "</think>\n\n")
+    }
+
+    /// Enough to list what the excerpts say and check it; a long think at
+    /// ~15 tokens/s would cost a minute.
+    static let thinkingBudget = 400
+
+    /// A short request beside the conversation (`aside`): read into a cache
+    /// of its own, so Pip's instructions and the conversation stay read.
+    /// Asked mid-answer through the shared cache, ask_files' 19-token
+    /// rewrite threw out the 3,883-token instructions, and the answer after
+    /// it spent 50 s reading them again.
+    private func answerAside(messages: [[String: Any]], model: any ChatLanguageModel,
+                             tokenizer: QwenTokenizer) -> OllamaClient.Reply {
+        let started = Date()
+        var text = QwenChat.header(messages: messages, tools: []) + QwenChat.conversation(messages: messages)
+        if spec.hybridThinking, text.hasSuffix("<|im_start|>assistant\n") { text += "<think>\n\n</think>\n\n" }
+        let tokens = tokenizer.encode(text)
+        let cache = model.newCache()
+        // All but the last token read; the last starts the reply.
+        prefill(Array(tokens.dropLast()), model: model, cache: cache)
+        let read = Date()
+        let output = generate(model: model, cache: cache, input: Array(tokens.suffix(1)),
+                              stop: [tokenizer.endOfTurn, tokenizer.endOfText]) { _ in true }
+        let seconds = Date().timeIntervalSince(read)
+        ActivityLog.write(.brain, String(format: "aside: read %ld tokens in %.2fs, wrote %ld in %.2fs",
+                                         tokens.count, read.timeIntervalSince(started), output.count, seconds))
         let parsed = QwenChat.parse(tokenizer.decode(output))
         return OllamaClient.Reply(content: parsed.content, toolCalls: parsed.calls, raw: parsed.raw)
     }

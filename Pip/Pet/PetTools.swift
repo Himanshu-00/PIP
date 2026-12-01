@@ -47,7 +47,8 @@ enum PetTools {
               "folder": string("Optional: only look in this folder, e.g. 'Uni' or 'Downloads'")],
              required: ["question"]),
         tool("timer",
-             "A countdown timer shown in the notch: start, pause, resume, add time, cancel, or say how long is left.",
+             "A countdown timer shown in the notch: start, pause, resume, add time, cancel, or say how long is "
+                + "left on it. Only when the user asks for a timer — \"how long until\" a date is calculate.",
              ["action": choice(["start", "pause", "resume", "add", "cancel", "status"], "What to do"),
               "minutes": number("For start/add: how many minutes (decimals allowed, e.g. 0.5)"),
               "label": string("Optional: what it's for, e.g. tea")],
@@ -74,7 +75,8 @@ enum PetTools {
              required: ["query"]),
         tool("recent_files",
              "List the files the user opened or changed in a time window. Use for 'what was I working on "
-             + "yesterday', 'files I changed this morning'.",
+             + "yesterday', 'files I changed this morning' — only when the user names a time. 'It's on my "
+             + "system' or 'check my Mac' means search their files (ask_files or find_files), not this.",
              ["when": string("The time, in the user's words, e.g. 'yesterday', 'last week', 'today'"),
               "folder": string("Optional: Desktop, Documents, Downloads or a path")],
              required: ["when"]),
@@ -140,6 +142,17 @@ enum PetTools {
              ["url": string("The address, e.g. 'github.com'")],
              required: ["url"]),
         tool("battery_status", "Report the battery level and whether it is charging.", [:], required: []),
+        // Counted, not guessed: asked "how long till then" (a date six weeks
+        // away), the brain said "11 months and 1 day". `Calculator`.
+        tool("calculate",
+             "Work something out exactly — never do it yourself: the time or date now, how long until or since a "
+                + "date, a date some days/weeks/months away, a sum or percentage, or a unit conversion. "
+                + "Not money between currencies (rates change: web_search).",
+             ["kind": choice(["now", "date", "math", "convert"], "What to work out"),
+              "expression": string("For date: the date as written ('20 Mar 2027') or an offset ('90 days after "
+                                   + "1 Dec 2026', '3 weeks from now'). For math: the sum ('1250*12 + 15% of 400'). "
+                                   + "For convert: '5 km to miles'.")],
+             required: ["kind"]),
     ]
 
     /// Working the Mac itself: sound, apps, and looking at the screen. Kept
@@ -269,10 +282,50 @@ enum FileFinder {
         "what", "which", "how", "much", "many", "when", "where", "who", "why", "did", "does", "do", "is",
         "are", "was", "were", "i", "my", "me", "tell", "say", "says", "said", "according", "total",
         "last", "month", "week", "year", "ago", "this", "there",
+        // "how much fees have I totally paid in all years": asking, not content.
+        "have", "has", "had", "all", "totally", "years", "in", "at",
     ]
 
+    /// The words the file answering `question` would hold, from Pip's brain
+    /// ("when do i fly hoem" → what kind of file it is and what
+    /// it says, spelt right). Nil when the brain isn't there or says nothing.
+    static func answerWords(for question: String) async -> String? {
+        guard LocalBrain.isDownloaded else { return nil }
+        let started = Date()
+        let messages: [[String: Any]] = [
+            ["role": "system", "content": "You turn a question into a search of the user's own files."],
+            ["role": "user", "content": "Question: \(question)\n\n"
+                + "Which of the user's files would answer it? Reply with two lines.\n"
+                + "File: the kind of file, in one to three words — what it is, not what the question asks "
+                + "(\"how much did I pay for the laptop\" → \"invoice\").\n"
+                + "Says: two to four words it would contain, spelt correctly."],
+        ]
+        guard let reply = try? await LocalBrain.shared.chat(messages: messages, tools: [], aside: true) else { return nil }
+        let lines = OllamaClient.stripThinking(reply.content).split(separator: "\n").map(String.init)
+        // The kind first: the search reads a kind from the start ("flight
+        // ticket perth") and files filed under it come first.
+        let value = { (label: String) in
+            lines.first { $0.lowercased().trimmingCharacters(in: .whitespaces).hasPrefix(label) }
+                .map { String($0.drop { $0 != ":" }.dropFirst()) } ?? ""
+        }
+        var line = value("file") + " " + value("says")
+        // Often it answers without the labels ("flight ticket"): that's the line.
+        if line.trimmingCharacters(in: .whitespaces).isEmpty { line = lines.prefix(2).joined(separator: " ") }
+        // Not the instruction's own words echoed back ("2022 expense records
+        // it contains 2022"), and each word once.
+        let asked = Set(Tokens.of("file says the kind of what it is would contain contains words spelt correctly"))
+        var seen = Set<String>()
+        let words = Tokens.of(line).filter {
+            !filler.contains($0) && !questionWords.contains($0) && !asked.contains($0) && seen.insert($0).inserted
+        }.prefix(6)
+        guard !words.isEmpty else { return nil }
+        let said = words.joined(separator: " ")
+        ActivityLog.write(.tool, String(format: "ask_files: searched also for \"%@\" (%.1fs)", said, Date().timeIntervalSince(started)))
+        return said
+    }
+
     /// Excerpts for the model to answer from: up to six files, read deeply,
-    /// cut into passages, scored by meaning plus question words, ~2,400
+    /// cut into passages, scored by meaning plus question words, ~4,500
     /// characters in all. Falls back to keyword windows without the embedding.
     static func evidence(question: String, query: String?, folder: URL? = nil) async -> (files: [URL], text: String) {
         var source = (query?.isEmpty == false ? query! : question)
@@ -290,34 +343,89 @@ enum FileFinder {
             guard !words.isEmpty else { return ([], "") }
             // The question carries the time ("last month"); the search words may not.
             let ranked = await SearchController.forPip.find(words.joined(separator: " "), timeHint: question)
-            chosen = ranked.filter { candidate in
+            // The search's own best three first, then others that clearly
+            // match, in rank order. A threshold alone took word lists that
+            // hold every word over the ticket the search ranked first.
+            let strong = ranked.dropFirst(3).filter { candidate in
                 candidate.matchesAll || candidate.features.nameMatch >= 0.6
                     || candidate.features.textMatch >= 0.4 || candidate.features.semanticMatch >= 0.4
             }
-            if chosen.isEmpty { chosen = Array(ranked.prefix(3)) }
-            chosen = Array(chosen.filter { FileManager.default.fileExists(atPath: $0.url.path) }.prefix(6))
+            // And the file closest in meaning, whatever its rank: a question
+            // is asked in words its answer needn't hold ("when do I fly
+            // home" — the ticket never says "home"; résumés and tax
+            // returns say both words and took every seat).
+            let top = Set(ranked.prefix(3).map(\.url))
+            let closest = ranked.filter { !top.contains($0.url) && $0.features.semanticMatch > 0 }
+                .max { $0.features.semanticMatch < $1.features.semanticMatch }
+            // And the best two for what the answer would say, in Pip's words
+            // (`answerWords`): found by what the file is, not by the
+            // question's words — unless the brain already gave its own query.
+            var rewritten: [Candidate] = []
+            if query?.isEmpty != false, let said = await answerWords(for: question), said != words.joined(separator: " ") {
+                rewritten = Array(await SearchController.forPip.find(said, timeHint: question).prefix(2))
+            }
+            chosen = Array(ranked.prefix(3)) + rewritten + (closest.map { [$0] } ?? []) + strong
+            var seen = Set<URL>()
+            chosen = Array(chosen.filter { seen.insert($0.url).inserted && FileManager.default.fileExists(atPath: $0.url.path) }
+                .prefix(6))
         }
         guard !chosen.isEmpty else { return ([], "") }
 
-        var blocks = await meaningExcerpts(question: question, needles: needles, files: chosen)
-        if blocks == nil { blocks = await keywordExcerpts(needles: needles, files: chosen) }
+        // Pip's own line about each file goes with it: a scan's handwritten
+        // address ("12 Example Street") was never recognised as text, but
+        // his description of the lease says it.
+        let notes = await ContentStore.shared.notes(for: chosen.map(\.url.path))
+        // With its facts ("Perth → Darwin: 20 Mar 2027"), read from the
+        // whole file when it was described, wherever the excerpts land.
+        let abouts = notes.compactMapValues { note -> String? in
+            guard let about = note.about else { return nil }
+            return note.facts.map { about + ". Facts: " + $0 } ?? about
+        }
+        var blocks = await meaningExcerpts(question: question, needles: needles, files: chosen, abouts: abouts)
+        if blocks == nil { blocks = await keywordExcerpts(needles: needles, files: chosen, abouts: abouts) }
         let text = "From the user's files (answer only from these, and name the file you used; "
-            + "if they don't say, tell the user it isn't there):\n" + (blocks ?? []).joined(separator: "\n\n")
+            + "if they don't say, tell the user it isn't there. A number, date or name from an earlier web "
+            + "search or guess is not the user's — only what these excerpts say. Adding amounts up: list each "
+            + "payment with its date, count each one once — the same payment shows in a receipt, a statement and "
+            + "an invoice, and a total line already sums the lines above it — and add them with calculate. "
+            + "Answer with the details: each date or amount you used, what it is and which file says it, then "
+            + "the answer; say what's still owing or unclear. Where Pip's note and the file's own text differ, "
+            + "the file's text is right):\n"
+            + (blocks ?? []).joined(separator: "\n\n")
         return (chosen.map(\.url), text)
     }
 
+    /// The answer to `question` from `evidence` alone, in a prompt of its
+    /// own: no tools, no conversation, no instructions about the Mac. The
+    /// brain answering inside the whole agent prompt (~4,000 tokens of tools)
+    /// read a clean ticket's departure date as its arrival date.
+    static func focusedAnswer(question: String, evidence: String) async -> String? {
+        guard LocalBrain.isDownloaded else { return nil }
+        let today = DateFormatter.localizedString(from: .now, dateStyle: .full, timeStyle: .none)
+        let messages: [[String: Any]] = [
+            ["role": "system", "content": "You answer the user's question from excerpts of their own files. "
+                + "Read the excerpts carefully: each table row belongs together (a date under a time is that "
+                + "time's date). Quote dates and amounts exactly as written. Today is \(today)."],
+            ["role": "user", "content": evidence + "\n\nQuestion: \(question)"],
+        ]
+        guard let reply = try? await LocalBrain.shared.chat(messages: messages, tools: [], aside: true) else { return nil }
+        return OllamaClient.stripThinking(reply.content)
+    }
+
     /// "[n] name — in folder, modified date:" — the line the model names its source from.
-    private static func blockHeader(_ number: Int, _ candidate: Candidate) -> String {
+    private static func blockHeader(_ number: Int, _ candidate: Candidate, about: String? = nil) -> String {
         let folder = candidate.url.deletingLastPathComponent().lastPathComponent
         let date = candidate.modified.map {
             DateFormatter.localizedString(from: $0, dateStyle: .medium, timeStyle: .none)
         } ?? "unknown date"
-        return "[\(number)] \(candidate.url.lastPathComponent) — in \(folder), modified \(date):"
+        let note = about.map { "\n(Pip's note on this file, from reading it before: \($0))" } ?? ""
+        return "[\(number)] \(candidate.url.lastPathComponent) — in \(folder), modified \(date):" + note
     }
 
     /// The older way, kept as the fallback: the indexed text (the first
     /// 4,000 characters), windows around the question's words.
-    private static func keywordExcerpts(needles: [String], files chosen: [Candidate]) async -> [String] {
+    private static func keywordExcerpts(needles: [String], files chosen: [Candidate],
+                                        abouts: [String: String] = [:]) async -> [String] {
         let extractor = TextExtractor()
         let budget = 2_400 / chosen.count
         var blocks: [String] = []
@@ -327,7 +435,7 @@ enum FileFinder {
                 body = await extractor.texts(for: [candidate])[candidate.url]?.text ?? ""
             }
             let excerpt = body.isEmpty ? "(no readable text)" : excerpts(of: body, around: needles, budget: budget)
-            blocks.append(blockHeader(index + 1, candidate) + "\n" + excerpt)
+            blocks.append(blockHeader(index + 1, candidate, about: abouts[candidate.url.path]) + "\n" + excerpt)
         }
         return blocks
     }
@@ -367,10 +475,10 @@ enum FileFinder {
         }
     }
 
-    /// Passages chosen by meaning, at most two per file, ~2,400 characters
+    /// Passages chosen by meaning, at most two per file, ~4,500 characters
     /// in all. Nil when the embedding isn't available or nothing had text.
     private static func meaningExcerpts(question: String, needles: [String],
-                                        files chosen: [Candidate]) async -> [String]? {
+                                        files chosen: [Candidate], abouts: [String: String] = [:]) async -> [String]? {
         let started = Date()
         let stems = Array(Set(needles))
         let fallbackReader = TextExtractor()
@@ -382,11 +490,18 @@ enum FileFinder {
                 group.addTask {
                     let modified = (try? candidate.url.resourceValues(forKeys: [.contentModificationDateKey]))?
                         .contentModificationDate
-                    let key = candidate.url.path + "|" + String(Int(modified?.timeIntervalSince1970 ?? 0))
+                    // "rows": read again since PDFs keep their rows (older
+                    // cached text ran a table's columns together).
+                    let key = candidate.url.path + "|" + String(Int(modified?.timeIntervalSince1970 ?? 0)) + "|rows"
                     let cached = await SemanticIndex.shared.askCached(key)
                     var text = cached.text ?? ""
                     if cached.text == nil {
-                        text = await TextExtractor.deepText(of: candidate)
+                        // Six seconds, then what the index already holds.
+                        let deep = await TextExtractor.deepText(of: candidate, within: 6)
+                        if deep == nil {
+                            ActivityLog.write(.tool, "ask_files: \(candidate.url.lastPathComponent) took over 6 s to read — using its indexed text")
+                        }
+                        text = deep ?? ""
                         if text.isEmpty {
                             text = await ContentStore.shared.record(path: candidate.url.path, modified: nil,
                                                                     anyDate: true)?.text ?? ""
@@ -449,27 +564,77 @@ enum FileFinder {
         // 4. Best first, within the budget: two per file when three or more
         //    were read (so a broad question spreads across them), more when
         //    there are fewer — the right passage is often third, not first.
-        let perFile = max(2, 6 / read.count)
-        var picks: [Int: [Int]] = [:]
+        //    The search's best file gets two more: a ticket's return leg
+        //    sits a passage after its outbound one.
+        //    But first: the search's best three, when short (a ticket, a
+        //    receipt, a letter), go in whole. Which passage holds the
+        //    answer depended on the question's wording — "when is my return
+        //    flight" got the outbound leg, "flight details returning" the
+        //    return one — and a short file has no need to guess.
+        // 6,000 once every file got its best passage first (4,500 left a
+        // ticket, fourth of six files, one passage: the wrong leg).
+        let budget = 6_000
         var used = 0
-        for entry in scored.sorted(by: { $0.score > $1.score }) {
+        var whole: [Int: String] = [:]
+        var picks: [Int: [Int]] = [:]
+        let ranked = scored.sorted(by: { $0.score > $1.score })
+        // Every file's best passage first: two short invoices went in whole
+        // and took the budget, and the statement listing each payment by date
+        // got nothing — so the brain added up the invoices' running totals.
+        var firsts: [Int: Int] = [:]
+        for entry in ranked where firsts[entry.file] == nil {
+            firsts[entry.file] = entry.position
+        }
+        let reserved = firsts.reduce(0) { $0 + read[$1.key].passages[$1.value].count }
+        // By how well each matched, not list order: "latest" puts the newest
+        // first, and the ticket saved three weeks earlier came fourth.
+        for file in read.indices.sorted(by: { read[$0].candidate.score > read[$1].candidate.score }).prefix(3) {
+            let text = read[file].text.trimmingCharacters(in: .whitespacesAndNewlines)
+            // Whole only within what the other files' best passages leave.
+            let others = reserved - (firsts[file].map { read[file].passages[$0].count } ?? 0)
+            guard !text.isEmpty, text.count <= 3_000, used + text.count + others <= budget else { continue }
+            whole[file] = text
+            used += text.count
+        }
+        for (file, position) in firsts where whole[file] == nil {
+            let passage = read[file].passages[position]
+            guard used + passage.count <= budget else { continue }
+            picks[file] = [position]
+            used += passage.count
+        }
+        let perFile = max(2, 6 / read.count)
+        for entry in ranked where whole[entry.file] == nil && picks[entry.file]?.contains(entry.position) != true {
             let passage = read[entry.file].passages[entry.position]
-            guard picks[entry.file, default: []].count < perFile, used + passage.count <= 2_400 else { continue }
+            let room = entry.file == 0 ? perFile + 2 : perFile
+            guard picks[entry.file, default: []].count < room, used + passage.count <= budget else { continue }
             picks[entry.file, default: []].append(entry.position)
             used += passage.count
         }
         var blocks: [String] = []
         for (file, document) in read.enumerated() {
-            guard let positions = picks[file] else { continue }
+            if let text = whole[file] {
+                blocks.append(blockHeader(blocks.count + 1, document.candidate, about: abouts[document.candidate.url.path])
+                              + "\n(the whole file)\n" + text)
+                continue
+            }
+            // No room for a passage: its header still goes, with Pip's note
+            // and facts on it ("payment date: 16-Sep-2025; amount: …").
+            guard let positions = picks[file] else {
+                if let note = abouts[document.candidate.url.path] {
+                    blocks.append(blockHeader(blocks.count + 1, document.candidate, about: note))
+                }
+                continue
+            }
             let excerpt = positions.sorted().map { document.passages[$0] }.joined(separator: " … ")
-            blocks.append(blockHeader(blocks.count + 1, document.candidate) + "\n" + excerpt)
+            blocks.append(blockHeader(blocks.count + 1, document.candidate, about: abouts[document.candidate.url.path])
+                          + "\n" + excerpt)
         }
         let names = read.map(\.candidate.url.lastPathComponent).joined(separator: ", ")
         ActivityLog.write(.tool, String(format: "ask_files: read %ld files (%@) — text %.0fms, embedded %ld in %.0fms, "
-                                        + "scored %ld passages, used %ld from %ld files",
+                                        + "scored %ld passages, used %ld from %ld files, %ld whole, %ld characters",
                                         read.count, names, readAt.timeIntervalSince(started) * 1000, missing.count,
                                         embeddedAt.timeIntervalSince(readAt) * 1000, scored.count,
-                                        picks.values.reduce(0) { $0 + $1.count }, picks.count))
+                                        picks.values.reduce(0) { $0 + $1.count }, picks.count, whole.count, used))
         return blocks
     }
 
@@ -643,28 +808,35 @@ enum FileFinder {
         var chosen = Array(fitting.prefix(limit))
         let urls = fitting.map(\.url)
         let askedKind = await MainActor.run { Set(urls.filter { SearchController.forPip.isAskedKind($0) }) }
+        let exactKind = await MainActor.run { Set(urls.filter { SearchController.forPip.isExactAskedKind($0) }) }
         let offKind = await MainActor.run { Set(urls.filter { !SearchController.forPip.fitsAskedKind($0) }) }
-        if chosen.count == limit, let best = fitting.first?.score, best > 0 {
+        // Close to the best — the best of those not of the very kind asked
+        // for, which come in anyway: one "July rent receipt" lifted by its
+        // kind left every photographed receipt far below it.
+        let best = (fitting.first { !exactKind.contains($0.url) } ?? fitting.first)?.score ?? 0
+        if chosen.count == limit, best > 0 {
             for candidate in fitting.dropFirst(limit).prefix(SearchController.extendedShortlist - limit)
             where candidate.score >= best * 0.8 {
                 chosen.append(candidate)
             }
-            // Pip described it as the kind asked for: in the list wherever it
-            // ranked (a paper whose text barely says "research" came 13th).
-            for candidate in fitting.dropFirst(limit) where chosen.count < SearchController.extendedShortlist
-                && askedKind.contains(candidate.url) && !chosen.contains(where: { $0.url == candidate.url }) {
-                chosen.append(candidate)
-            }
-            // A kind of file was asked for ("rent receipts"): a list, so every
-            // file holding all the words too — photographed receipts score
-            // below the described ones, but they're receipts.
-            if !askedKind.isEmpty, fitting.first?.matchesAll == true {
+            func add(_ wanted: (Candidate) -> Bool) {
                 for candidate in fitting.dropFirst(limit) where chosen.count < SearchController.extendedShortlist
-                    && candidate.matchesAll && !offKind.contains(candidate.url)
-                    && !chosen.contains(where: { $0.url == candidate.url }) {
+                    && wanted(candidate) && !chosen.contains(where: { $0.url == candidate.url }) {
                     chosen.append(candidate)
                 }
             }
+            // Pip described it as the very kind asked for: in the list
+            // wherever it ranked (a paper whose text barely says "research"
+            // came 13th).
+            add { exactKind.contains($0.url) }
+            // A kind of file was asked for ("rent receipts"): a list, so every
+            // file holding all the words too — photographed receipts score
+            // below the described ones, but they're receipts. Before another
+            // kind of the same thing (a visa receipt).
+            if !askedKind.isEmpty, fitting.first?.matchesAll == true {
+                add { $0.matchesAll && !offKind.contains($0.url) }
+            }
+            add { askedKind.contains($0.url) }
         }
         if !chosen.isEmpty {
             await SearchController.forPip.remember(shown: chosen)
