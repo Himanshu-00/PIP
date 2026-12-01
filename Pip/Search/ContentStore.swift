@@ -256,6 +256,14 @@ actor ContentStore {
             SQLite.Migration(version: 11, name: "documents.facts") {
                 SQLite.addColumn($0, "documents", "facts", "TEXT")
             },
+            // PDFs read again with their rows kept (`TextExtractor.pageRows`):
+            // tables had their columns run together, and facts written from
+            // that text were wrong ("return date" for the arrival). Headings
+            // NULL is the existing "read once more" mark (`record`,
+            // `isCurrent`); descriptions and kinds stay, facts are read again.
+            SQLite.Migration(version: 12, name: "PDFs read again with rows") {
+                SQLite.exec($0, "UPDATE documents SET headings = NULL, facts = NULL WHERE lower(path) LIKE '%.pdf'")
+            },
         ]
     }
 

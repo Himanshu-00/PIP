@@ -281,7 +281,25 @@ actor SemanticIndex {
     /// for "Ask your files", where the answer can be on page 30. The overlap
     /// keeps a sentence cut at a boundary whole in one of the two passages.
     static func overlappingPassages(from text: String, overlapWords: Int = 12) -> [String] {
-        let words = text.split(whereSeparator: { $0.isWhitespace })
+        // Line breaks kept between words: a table row ("03-Mar-2026 | BPay |
+        // $1,200.00") is read as one, not run into the next.
+        var words: [Substring] = []
+        var breaks: [Bool] = []   // a line break before this word
+        var sawBreak = false
+        var index = text.startIndex
+        while index < text.endIndex {
+            if text[index].isWhitespace {
+                if text[index].isNewline { sawBreak = true }
+                index = text.index(after: index)
+                continue
+            }
+            var end = index
+            while end < text.endIndex, !text[end].isWhitespace { end = text.index(after: end) }
+            words.append(text[index..<end])
+            breaks.append(sawBreak)
+            sawBreak = false
+            index = end
+        }
         var out: [String] = []
         var start = 0
         while start < words.count {
@@ -291,7 +309,11 @@ actor SemanticIndex {
                 length += words[end].count + 1
                 end += 1
             }
-            out.append(words[start..<end].joined(separator: " "))
+            var passage = String(words[start])
+            for position in (start + 1)..<max(start + 1, end) {
+                passage += (breaks[position] ? "\n" : " ") + words[position]
+            }
+            out.append(passage)
             if end >= words.count { break }
             start = max(start + 1, end - overlapWords)
         }

@@ -154,7 +154,8 @@ actor TextExtractor {
                   let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
                 return Extracted(text: "", title: nil)
             }
-            let words = await ocr(image, characterLimit: characterLimit)
+            // Rows kept: a receipt's "Rent | $980.00" stays one line.
+            let words = await ocr(image, characterLimit: characterLimit, keepLines: true)
             let labels = await pictureLabels(image)
             let shows = labels.isEmpty ? "" : "Picture of: " + labels.joined(separator: ", ") + ".\n"
             return Extracted(text: shows + words, title: nil, headings: labels)
@@ -226,12 +227,16 @@ actor TextExtractor {
 
         var collected = header.isEmpty ? "" : header + ". "
         for index in 0..<min(document.pageCount, pageLimit) {
-            guard let page = document.page(at: index), let text = page.string else { continue }
+            // Rows rebuilt by position: a PDF stores text in drawing order,
+            // often a column at a time, so a table's dates, descriptions and
+            // amounts came out as three runs nobody could pair up ("03-Mar-2026
+            // 09-Oct-2025 BPay Telegraphic Transfer $1,200.00 $3,450.00").
+            guard let page = document.page(at: index), let text = Self.pageRows(page) ?? page.string else { continue }
             collected += text + "\n"
             if collected.count >= characterLimit || Task.isCancelled { break }
         }
 
-        var cleaned = clean(collected, limit: characterLimit)
+        var cleaned = cleanLines(collected, limit: characterLimit)
         // Falls back to the first line when the metadata field is absent or
         // was one of the generator's placeholders.
         var bestTitle = title ?? pageOneTitle(document) ?? heading(in: collected)
@@ -245,10 +250,10 @@ actor TextExtractor {
         for index in 0..<min(document.pageCount, 3) {
             guard let page = document.page(at: index),
                   let image = render(page) else { continue }
-            scanned += await ocr(image, characterLimit: characterLimit) + "\n"
+            scanned += await ocr(image, characterLimit: characterLimit, keepLines: true) + "\n"
             if scanned.count >= characterLimit || Task.isCancelled { break }
         }
-        cleaned = clean(scanned, limit: characterLimit)
+        cleaned = cleanLines(scanned, limit: characterLimit)
         // A scan's first recognised line is its heading just as much.
         bestTitle = title ?? heading(in: scanned)
         return Extracted(text: cleaned, title: bestTitle, headings: headingLines(in: scanned))
@@ -723,6 +728,45 @@ actor TextExtractor {
             lock.unlock()
             pending?.resume(returning: value)
         }
+    }
+
+    /// A page's text as rows, read by where each line sits: pieces at the
+    /// same height joined with " | ", top to bottom. Nil for a page set in
+    /// columns of prose (two wide pieces side by side in most shared rows),
+    /// whose own reading order is right — rows would weave the columns.
+    static func pageRows(_ page: PDFPage) -> String? {
+        let box = page.bounds(for: .mediaBox)
+        guard let lines = page.selection(for: box)?.selectionsByLine() else { return nil }
+        var pieces: [(rect: CGRect, text: String)] = []
+        for line in lines {
+            let text = (line.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !text.isEmpty { pieces.append((line.bounds(for: page), text)) }
+        }
+        guard !pieces.isEmpty else { return nil }
+        var rows: [[(rect: CGRect, text: String)]] = []
+        for piece in pieces.sorted(by: { $0.rect.midY > $1.rect.midY }) {
+            if let first = rows.last?.first,
+               abs(first.rect.midY - piece.rect.midY) < max(2, min(first.rect.height, piece.rect.height) / 2) {
+                rows[rows.count - 1].append(piece)
+            } else {
+                rows.append([piece])
+            }
+        }
+        let shared = rows.filter { $0.count >= 2 }
+        let prose = shared.filter { row in row.filter { $0.rect.width > box.width * 0.3 }.count >= 2 }
+        if shared.count >= 5, Double(prose.count) / Double(shared.count) > 0.3 { return nil }
+        return rows.map { $0.sorted { $0.rect.minX < $1.rect.minX }.map(\.text).joined(separator: " | ") }
+            .joined(separator: "\n")
+    }
+
+    /// `clean`, keeping line breaks: a table's rows are its meaning.
+    private static func cleanLines(_ text: String, limit: Int) -> String {
+        let lines = text.replacingOccurrences(of: "-\n", with: "")
+            .components(separatedBy: .newlines)
+            .map { $0.components(separatedBy: .whitespaces).filter { !$0.isEmpty }.joined(separator: " ") }
+            .filter { !$0.isEmpty }
+        let joined = lines.joined(separator: "\n")
+        return joined.count > limit ? String(joined.prefix(limit)) : joined
     }
 
     /// Collapses whitespace and truncates.

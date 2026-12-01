@@ -387,9 +387,29 @@ enum FileFinder {
             + "if they don't say, tell the user it isn't there. A number, date or name from an earlier web "
             + "search or guess is not the user's — only what these excerpts say. Adding amounts up: list each "
             + "payment with its date, count each one once — the same payment shows in a receipt, a statement and "
-            + "an invoice, and a total line already sums the lines above it — and add them with calculate):\n"
+            + "an invoice, and a total line already sums the lines above it — and add them with calculate. "
+            + "Answer with the details: each date or amount you used, what it is and which file says it, then "
+            + "the answer; say what's still owing or unclear. Where Pip's note and the file's own text differ, "
+            + "the file's text is right):\n"
             + (blocks ?? []).joined(separator: "\n\n")
         return (chosen.map(\.url), text)
+    }
+
+    /// The answer to `question` from `evidence` alone, in a prompt of its
+    /// own: no tools, no conversation, no instructions about the Mac. The
+    /// brain answering inside the whole agent prompt (~4,000 tokens of tools)
+    /// read a clean ticket's departure date as its arrival date.
+    static func focusedAnswer(question: String, evidence: String) async -> String? {
+        guard LocalBrain.isDownloaded else { return nil }
+        let today = DateFormatter.localizedString(from: .now, dateStyle: .full, timeStyle: .none)
+        let messages: [[String: Any]] = [
+            ["role": "system", "content": "You answer the user's question from excerpts of their own files. "
+                + "Read the excerpts carefully: each table row belongs together (a date under a time is that "
+                + "time's date). Quote dates and amounts exactly as written. Today is \(today)."],
+            ["role": "user", "content": evidence + "\n\nQuestion: \(question)"],
+        ]
+        guard let reply = try? await LocalBrain.shared.chat(messages: messages, tools: [], aside: true) else { return nil }
+        return OllamaClient.stripThinking(reply.content)
     }
 
     /// "[n] name — in folder, modified date:" — the line the model names its source from.
@@ -470,7 +490,9 @@ enum FileFinder {
                 group.addTask {
                     let modified = (try? candidate.url.resourceValues(forKeys: [.contentModificationDateKey]))?
                         .contentModificationDate
-                    let key = candidate.url.path + "|" + String(Int(modified?.timeIntervalSince1970 ?? 0))
+                    // "rows": read again since PDFs keep their rows (older
+                    // cached text ran a table's columns together).
+                    let key = candidate.url.path + "|" + String(Int(modified?.timeIntervalSince1970 ?? 0)) + "|rows"
                     let cached = await SemanticIndex.shared.askCached(key)
                     var text = cached.text ?? ""
                     if cached.text == nil {

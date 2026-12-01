@@ -295,7 +295,8 @@ final class DocumentNotes {
             .filter { !$0.hasPrefix(".") && $0 != url.lastPathComponent }
             .sorted().prefix(8).joined(separator: ", ")
         let opening = document.text
-            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .replacingOccurrences(of: #"[ \t]+"#, with: " ", options: .regularExpression)
+            .replacingOccurrences(of: #"\n\s*\n+"#, with: "\n", options: .regularExpression)
             .prefix(readLength)
         guard opening.count >= 20 || document.title != nil else { return ("", nil, "") }
         var lines = ["File: \(url.lastPathComponent)",
@@ -328,7 +329,8 @@ final class DocumentNotes {
     static func facts(of document: ContentStore.ToReadFacts) async -> String? {
         let url = URL(fileURLWithPath: document.path)
         let home = NSHomeDirectory()
-        let text = document.text.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+        let text = document.text.replacingOccurrences(of: #"[ \t]+"#, with: " ", options: .regularExpression)
+            .replacingOccurrences(of: #"\n\s*\n+"#, with: "\n", options: .regularExpression)
             .prefix(readLength)
         guard text.count >= 20 else { return "" }
         var lines = ["File: \(url.lastPathComponent)",
@@ -354,7 +356,8 @@ final class DocumentNotes {
                      "Folder: " + url.deletingLastPathComponent().path.replacingOccurrences(of: home, with: "~"),
                      "What it is: \(document.about)"]
         if let title = document.title, !title.isEmpty { lines.append("Title: \(title)") }
-        let opening = document.opening.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression).prefix(400)
+        let opening = document.opening.replacingOccurrences(of: #"[ \t]+"#, with: " ", options: .regularExpression)
+            .replacingOccurrences(of: #"\n\s*\n+"#, with: "\n", options: .regularExpression).prefix(400)
         if !opening.isEmpty { lines.append("It starts: \(opening)") }
         let messages: [[String: Any]] = [["role": "system", "content": system],
                                          ["role": "user", "content": lines.joined(separator: "\n") + "\n\n" + kindQuestion]]
