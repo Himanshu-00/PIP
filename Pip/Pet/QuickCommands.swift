@@ -77,6 +77,12 @@ enum QuickCommands {
                            arguments: ["query": "screenshot", "from": from, "folder": folder, "mode": "move"])
         }
 
+        // --- Standing rules for downloads (`FileRules`) ---
+        if matches(text, #"^(?:what|which) (?:rules|download rules) (?:do i have|have i (?:got|set|made))$"#)
+            || matches(text, #"^(?:list|show)(?: me)? (?:my |the )?(?:download )?rules$"#) {
+            return Command(tool: "add_rule", arguments: ["action": "list"])
+        }
+
         // --- Dates in the user's files (`ComingUp`) ---
         if matches(text, #"^(?:what(?:'s| is|s)|is (?:there )?anything|anything|have i got anything|do i have anything) "#
                    + #"(?:coming up|due(?: soon)?|upcoming)(?: soon)?(?: in my files)?$"#)

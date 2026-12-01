@@ -23,6 +23,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let tidy = FileTidy()
     let screenshotTidy = ScreenshotTidy()
     let comingUp = ComingUp()
+    let rules = FileRules()
     let shelf = ScreenshotShelf()
     let indexer = ContentIndexer()
     let pet = Pet()
@@ -547,6 +548,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // Work out a name and a folder for it; the row updates when ready.
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                // A standing rule first (`FileRules`): it moves the file, and that's the row.
+                if await self.rules.apply(to: url) {
+                    self.downloads.clearLatest()
+                    self.refreshUtility()
+                    // The Undo row is for a moment, not forever.
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 60) { [weak self] in
+                        guard let self, self.rules.done?.original == url else { return }
+                        self.rules.dismiss()
+                        self.refreshUtility()
+                    }
+                    return
+                }
                 self.tidy.suggestsFolders = self.prefs.suggestsDownloadFolders
                 await self.tidy.prepare(for: url)
                 self.refreshUtility()
@@ -654,6 +667,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 secondaryTitle: "Undo",
                 secondaryAction: { [weak self] in
                     self?.tidy.undo()
+                    self?.refreshUtility()
+                })
+            return
+        }
+        if prefs.watchesDownloads, let moved = rules.done {
+            state.utility = NotchUtility(
+                id: "rule-moved:" + moved.now.path,
+                symbol: "checkmark.circle.fill",
+                tint: Self.downloadTint,
+                title: "Moved to " + FileRules.shortName(moved.now.deletingLastPathComponent().path) + " · rule",
+                subtitle: moved.now.lastPathComponent,
+                actionTitle: "Reveal",
+                action: { NSWorkspace.shared.activateFileViewerSelecting([moved.now]) },
+                secondaryTitle: "Undo",
+                secondaryAction: { [weak self] in
+                    self?.rules.undo()
                     self?.refreshUtility()
                 })
             return

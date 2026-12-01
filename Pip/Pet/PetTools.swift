@@ -46,6 +46,19 @@ enum PetTools {
               "query": string("Optional: which files to look in, e.g. 'rent receipts' or 'offer letter'"),
               "folder": string("Optional: only look in this folder, e.g. 'Uni' or 'Downloads'")],
              required: ["question"]),
+        // Standing rules for new downloads (`FileRules`); one tool for add, list and remove.
+        tool("add_rule",
+             "Standing rules for new downloads: add one when the user says always / from now on / every time "
+             + "(e.g. 'always move invoices from Downloads to Finance/Invoices'), list them, or remove one "
+             + "('stop moving invoices'). Give at least one of kind, name_contains, extension, site.",
+             ["action": choice(["add", "list", "remove"], "What to do"),
+              "kind": string("For add: what kind of file, singular, e.g. invoice, payslip, research paper"),
+              "name_contains": string("For add: words in the file name"),
+              "extension": string("For add: the file type, e.g. pdf"),
+              "site": string("For add: the site it was downloaded from, e.g. moodle.edu"),
+              "folder": string("For add: where they go, e.g. Finance/Invoices"),
+              "which": string("For remove: words naming the rule, e.g. invoices")],
+             required: ["action"]),
         tool("coming_up", "List what the user's files say is due soon (visa expiry, rent, assignments).",
              [:], required: []),
         tool("timer",

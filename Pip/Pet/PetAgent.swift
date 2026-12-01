@@ -57,7 +57,7 @@ final class PetAgent: ObservableObject {
     private static let activityWords: [String: String] = [
         "find_files": "Looking through your files…", "open_file": "Opening the file…",
         "collect_files": "Gathering the files…", "ask_files": "Reading your files…", "timer": "Setting the timer…",
-        "coming_up": "Looking at what's due…",
+        "coming_up": "Looking at what's due…", "add_rule": "Updating your rules…",
         "copy_file": "Copying…", "rename_file": "Renaming…",
         "reveal_file": "Showing it in Finder…", "web_search": "Searching the web…",
         "read_webpage": "Reading the page…", "search_conversations": "Remembering…",
@@ -699,6 +699,9 @@ final class PetAgent: ObservableObject {
         // Music starting by itself would be a surprise.
         "play_music": ["play", "music", "song", "listen", "put on", "playlist", "album"],
         "read_clipboard": ["copied", "copy", "clipboard", "pasted", "paste"],
+        // A rule moves every matching download from then on.
+        "add_rule": ["always", "rule", "every time", "everytime", "whenever", "from now on", "automatic",
+                     "stop moving", "stop putting", "stop sending", "don't move", "anymore", "any more"],
         // Questions about files went to the screen instead: 7 looks in a row
         // for a ticket's date, one reading "6 Nov" off it.
         // Not a bare "see": "can I see her?" asks for pictures, and got the
@@ -1751,7 +1754,7 @@ final class PetAgent: ObservableObject {
         "open_file", "reveal_file", "open_app",
         "battery_status", "now_playing", "look_at_screen", "look_at_photo", "take_screenshot", "create_folder",
         "move_file", "trash_file", "collect_files", "copy_file", "rename_file", "timer", "undo_files",
-        "recent_files", "find_duplicates", "suggest_names", "organize_folder", "coming_up",
+        "recent_files", "find_duplicates", "suggest_names", "organize_folder", "coming_up", "add_rule",
     ]
 
     /// Whether this tool's result is the whole answer to the request. A file
@@ -1855,6 +1858,8 @@ final class PetAgent: ObservableObject {
             foundThisRequest.formUnion(files.map(\.path))
             found = files
             return evidence
+        case "add_rule":
+            return await standingRule(arguments)
         case "coming_up":
             // What content.db's `dates` holds (`FileDates`): the next five, dismissed ones left out.
             let dates = await ContentStore.shared.upcomingDates(until: Date().addingTimeInterval(366 * 86_400))
@@ -2104,6 +2109,110 @@ final class PetAgent: ObservableObject {
         default:
             return "I don't have a tool called \(name)."
         }
+    }
+
+    /// `add_rule`: add, list or remove a standing rule for new downloads (`FileRules`).
+    private func standingRule(_ arguments: [String: Any]) async -> String {
+        let text = { (key: String) -> String? in
+            let value = (arguments[key] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return value.isEmpty || value.lowercased() == "none" ? nil : value
+        }
+        var rules = FileRules.load()
+        switch text("action")?.lowercased() ?? "list" {
+        case "list":
+            guard !rules.isEmpty else { return "You have no rules for downloads yet." }
+            return "Your rules: " + rules.map { FileRules.sentence($0) }.joined(separator: "; ") + "."
+        case "remove":
+            let words = Set(Tokens.of(text("which") ?? currentRequest).map(Kinds.singular))
+            let scored = rules.map { rule -> (rule: FileRules.Rule, score: Int) in
+                let said = Set(Tokens.of(FileRules.sentence(rule) + " " + rule.folder).map(Kinds.singular))
+                return (rule, said.intersection(words).count)
+            }.filter { $0.score > 0 }.sorted { $0.score > $1.score }
+            guard let best = scored.first, scored.count == 1 || best.score > scored[1].score else {
+                return rules.isEmpty ? "You have no rules for downloads." : scored.isEmpty
+                    ? "None of your rules matches that. They are: " + rules.map { FileRules.sentence($0) }.joined(separator: "; ") + "."
+                    : "Which one? " + scored.map { FileRules.sentence($0.rule) }.joined(separator: "; ") + "."
+            }
+            rules.removeAll { $0.id == best.rule.id }
+            FileRules.save(rules)
+            ActivityLog.write(.system, "rules: removed “\(FileRules.sentence(best.rule))” (\(rules.count) left)")
+            return "Done — \(FileRules.sentence(best.rule).replacingOccurrences(of: " go to ", with: " won't go to ")) any more."
+        case "add":
+            // Only what the user said: the brain added "pdf" to "always move invoices".
+            let said = userTyped
+            let saidWords = Set(Tokens.of(said).map(Kinds.singular))
+            func kept(_ value: String?, _ isSaid: (String) -> Bool) -> String? {
+                guard let value, !value.isEmpty, isSaid(value) else { return nil }
+                return value
+            }
+            let kind = kept(text("kind").flatMap(Kinds.normalise)) { kind in
+                kind.split(separator: " ").contains { saidWords.contains(String($0)) }
+            }
+            // A name only when they spoke of names: it echoed "invoice" as one too.
+            let name = kept(text("name_contains")?.lowercased()) { word in
+                said.contains(word) && ["name", "called", "titled", "\""].contains { said.contains($0) }
+            }
+            let ext = kept(text("extension")?.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ". "))) {
+                saidWords.contains($0)
+            }
+            let site = kept(text("site")?.lowercased()
+                .replacingOccurrences(of: #"^(?:https?://)?(?:www\.)?"#, with: "", options: .regularExpression)
+                .components(separatedBy: "/").first) { site in
+                said.contains(String(site.split(separator: ".").first ?? ""))
+            }
+            guard kind != nil || name != nil || ext != nil || site != nil else {
+                return "Not added: which downloads should it take — a kind of file, a name, a file type or a site?"
+            }
+            guard let folderName = text("folder") else { return "Not added: which folder should they go to?" }
+            guard rules.count < FileRules.most else {
+                return "Not added: you have \(rules.count) rules already. Remove one first."
+            }
+            guard let folder = await ruleFolder(folderName) else {
+                return "Not added: I can only file things in folders inside your home folder."
+            }
+            if !FileManager.default.fileExists(atPath: folder.path) {
+                guard await confirm("There's no \(FileRules.shortName(folder.path)) folder yet. Make "
+                                    + folder.path.replacingOccurrences(of: NSHomeDirectory(), with: "~") + "?")
+                else { return "The user said no — no rule was added and no folder made. Tell them." }
+                try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            }
+            var rule = FileRules.Rule(kind: kind, nameContains: name, fileExtension: ext, site: site, folder: folder.path)
+            // The same downloads again: the new folder replaces the old.
+            if let same = rules.firstIndex(where: { $0.kind == kind && $0.nameContains == name
+                                                    && $0.fileExtension == ext && $0.site == site }) {
+                rule.id = rules[same].id
+                rules[same] = rule
+            } else {
+                rules.append(rule)
+            }
+            FileRules.save(rules)
+            ActivityLog.write(.system, "rules: added “\(FileRules.sentence(rule))” (\(rules.count) in all)")
+            showFolder(folder)
+            return "From now on, \(FileRules.sentence(rule))."
+        default:
+            return "I can add, list or remove a rule."
+        }
+    }
+
+    /// A rule's folder: an existing one by name ("Invoices", "Finance/Invoices"),
+    /// else a new one under the folder its first part names, else in Documents.
+    private func ruleFolder(_ name: String) async -> URL? {
+        let parts = name.split(separator: "/").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        guard !parts.isEmpty else { return nil }
+        if name.hasPrefix("/") || name.hasPrefix("~") { return DailyTools.place(name) }
+        if let place = DailyTools.place(name), FileManager.default.fileExists(atPath: place.path) { return place }
+        // "Finance/Invoices": wherever Finance is, then Invoices inside it.
+        if let top = await FileFinder.folder(named: parts[0]) {
+            let folder = parts.dropFirst().reduce(top) { $0.appendingPathComponent($1) }
+            return DailyTools.isOffLimits(folder) ? nil : folder
+        }
+        if ["desktop", "documents", "downloads"].contains(parts[0].lowercased()) { return DailyTools.place(name) }
+        return DailyTools.place("Documents/" + parts.joined(separator: "/"))
+    }
+
+    private func showFolder(_ folder: URL) {
+        foundPaths.insert(folder.path)
+        found = [folder]
     }
 
     /// Waits for a yes or no from the chat.
