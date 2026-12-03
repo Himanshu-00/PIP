@@ -19,8 +19,3 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
-Third-party code keeps its own licence: the vendored Kokoro voice code in
-Pip/Voice/Kokoro (see the LICENSE-*.txt files there). The models Pip downloads
-on first use (Qwen3.5, Kokoro-82M, Apple's MobileCLIP) are not part of this
-repository and come under their own licences.
