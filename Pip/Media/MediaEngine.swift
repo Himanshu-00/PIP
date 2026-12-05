@@ -203,7 +203,7 @@ final class MediaEngine: ObservableObject {
         artworkTask = Task { [weak self] in
             var image: NSImage?
 
-            if let urlString, let url = URL(string: urlString), url.scheme?.hasPrefix("http") == true {
+            if !Offline.isOn, let urlString, let url = URL(string: urlString), url.scheme?.hasPrefix("http") == true {
                 if let (data, _) = try? await URLSession.shared.data(from: url) {
                     image = NSImage(data: data)
                 }

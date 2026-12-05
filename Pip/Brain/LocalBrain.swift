@@ -737,6 +737,9 @@ final class FileDownload: NSObject, URLSessionDownloadDelegate, @unchecked Senda
     }
 
     func run(from url: URL) async throws {
+        guard !Offline.isOn else {
+            throw LocalBrain.Failure(message: "Offline Mode is on, so nothing can be downloaded. Turn it off in the menu bar.")
+        }
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             lock.lock()
             self.continuation = continuation

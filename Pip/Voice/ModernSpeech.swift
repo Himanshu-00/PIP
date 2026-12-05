@@ -34,6 +34,13 @@ final class ModernSpeech: @unchecked Sendable {
             if await !AssetInventory.reservedLocales.contains(where: { $0.identifier == locale.identifier }) {
                 _ = try await AssetInventory.reserve(locale: locale)
             }
+            if await AssetInventory.status(forModules: [transcriber]) != .installed {
+                // Not downloaded yet: offline, the old recogniser is used.
+                guard !Offline.isOn else {
+                    ActivityLog.write(.voice, "Offline Mode: speech model not downloaded; using the old one")
+                    return
+                }
+            }
             if await AssetInventory.status(forModules: [transcriber]) != .installed,
                let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
                 ActivityLog.write(.voice, "downloading the speech model…")

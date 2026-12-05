@@ -347,6 +347,7 @@ enum MusicPlayer {
     /// a web search, like Pip's others — no account, nothing personal sent
     /// beyond the words asked for. Nil offline or with no match.
     static func lookUp(_ query: String) async -> Song? {
+        guard !Offline.isOn else { return nil }
         var components = URLComponents(string: "https://itunes.apple.com/search")
         components?.queryItems = [
             URLQueryItem(name: "term", value: query), URLQueryItem(name: "media", value: "music"),

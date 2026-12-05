@@ -28,6 +28,7 @@ enum WebAccess {
     static func search(_ query: String) async -> String {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "What should I search for?" }
+        guard !Offline.isOn else { return Offline.sentence }
         guard let results = try? await results(for: trimmed) else {
             return "I couldn't reach the internet just now."
         }
@@ -105,6 +106,7 @@ enum WebAccess {
 
     /// A page's title and readable text, trimmed for the model.
     static func read(_ address: String) async -> String {
+        guard !Offline.isOn else { return Offline.sentence }
         var text = address.trimmingCharacters(in: .whitespacesAndNewlines)
         if !text.lowercased().hasPrefix("http") { text = "https://" + text }
         guard let url = URL(string: text), let host = url.host,
@@ -272,6 +274,7 @@ enum WebAccess {
 
     /// A body as bytes, at most `limit` (pictures).
     private static func fetchData(_ url: URL, limit: Int) async throws -> Data {
+        guard !Offline.isOn else { throw URLError(.notConnectedToInternet) }
         var request = URLRequest(url: url)
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         let (bytes, response) = try await session.bytes(for: request, delegate: PublicRedirects())
@@ -305,6 +308,7 @@ enum WebAccess {
     /// stops there instead of arriving whole and being trimmed.
     /// `publicOnly`: redirects to a local address are refused too.
     private static func fetch(_ url: URL, publicOnly: Bool = false) async throws -> String {
+        guard !Offline.isOn else { throw URLError(.notConnectedToInternet) }
         var request = URLRequest(url: url)
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
