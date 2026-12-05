@@ -145,6 +145,11 @@ final class VoiceInput: ObservableObject {
         // The newer speech model when it's ready.
         if #available(macOS 26.0, *), startModernSession() { return true }
         guard let recognizer, recognizer.isAvailable else { return false }
+        // Without on-device support the old recogniser sends audio to Apple.
+        guard recognizer.supportsOnDeviceRecognition || !Offline.isOn else {
+            ActivityLog.write(.voice, "Offline Mode: on-device speech isn't available for this language")
+            return false
+        }
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true
         if recognizer.supportsOnDeviceRecognition { request.requiresOnDeviceRecognition = true }

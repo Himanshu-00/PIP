@@ -1169,6 +1169,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(item)
         }
         menu.addItem(.separator())
+        menu.addItem(offlineSwitchItem())
 
         // Settings, grouped: Pip, Suggestions, Search, Privacy & Data.
         let settings = NSMenu()
@@ -1654,6 +1655,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func toggleSpeaksTyped() {
         voice.speaksTyped.toggle()
+    }
+
+    /// "Offline Mode" with a real switch (a menu item's own view), so it
+    /// reads as on/off rather than a checkmark.
+    private func offlineSwitchItem() -> NSMenuItem {
+        let label = NSTextField(labelWithString: "Offline Mode")
+        label.font = .menuFont(ofSize: 0)
+        let toggle = NSSwitch()
+        toggle.controlSize = .mini
+        toggle.state = Offline.isOn ? .on : .off
+        toggle.target = self
+        toggle.action = #selector(toggleOffline(_:))
+        let row = NSStackView(views: [label, NSView(), toggle])
+        row.orientation = .horizontal
+        row.edgeInsets = NSEdgeInsets(top: 3, left: 14, bottom: 3, right: 14)
+        row.frame = NSRect(x: 0, y: 0, width: 220, height: 26)
+        row.autoresizingMask = [.width]
+        let item = NSMenuItem()
+        item.view = row
+        return item
+    }
+
+    @objc private func toggleOffline(_ sender: NSSwitch) {
+        Offline.isOn = sender.state == .on
+        ActivityLog.write(.system, "Offline Mode: \(Offline.isOn ? "on" : "off")")
     }
 
     @objc private func toggleClipboardOffers() {

@@ -1501,6 +1501,7 @@ final class PetAgent: ObservableObject {
             return await MacControl.openApp(app)
 
         case "open_website":
+            guard !Offline.isOn else { return Offline.sentence }
             var address = (arguments["url"] as? String ?? "").trimmingCharacters(in: .whitespaces)
             if !address.lowercased().hasPrefix("http://"), !address.lowercased().hasPrefix("https://") {
                 address = "https://" + address
@@ -1511,6 +1512,7 @@ final class PetAgent: ObservableObject {
 
         case "web_search":
             let query = arguments["query"] as? String ?? ""
+            guard !Offline.isOn else { return Offline.sentence }
             // Pictures: DuckDuckGo's image tab, in the browser. (Fetching its
             // images for the notch would mean its internal, unpublished
             // endpoint — not done.) The same outward check has run.
