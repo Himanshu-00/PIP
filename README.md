@@ -26,13 +26,13 @@ Fully on-device — nothing you ask, say or keep leaves your Mac.
 
 <div>
 
-[!TIP] Try it without building: download the DMG from Releases, open it and drag Pip into Applications.
+[!TIP] **Try it without building: download the DMG from Releases**, open it and drag Pip into Applications.
 
 Why macOS blocks it: the DMG isn't notarized by Apple (that needs a paid Apple Developer account), so macOS can't check who made it or scan it in advance. You have to approve it yourself to run it. Only do this for a copy downloaded from this repository's Releases page.
 
 macOS will ask you to verify the app the first time you open it. If it's blocked, go to System Settings → Privacy & Security, click Open Anyway and confirm. Then allow the permissions Pip asks for.
 
-[!IMPORTANT] Deep search requires a 7+ GB model download. Make sure you have enough free disk space and a stable internet connection.
+[!IMPORTANT] **Deep search requires a 7+ GB model download. Make sure you have enough free disk space and a stable internet connection.**
 
 </div>
 
